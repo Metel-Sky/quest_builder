@@ -1,0 +1,14 @@
+---
+description: Always save generated images to the Desktop
+alwaysApply: true
+---
+
+# Generated images location
+
+Whenever you generate, edit, or export an image for the user, **always place the final file on the Desktop**:
+
+`C:\Users\djkif\Desktop\`
+
+- Prefer saving/copying the deliverable there (not only under `.cursor/.../assets`).
+- If a tool writes elsewhere first, copy the result to the Desktop and tell the user the Desktop path.
+- Use a clear filename (e.g. `portrait-realistic-short-hair.jpg`).

@@ -1,0 +1,15 @@
+---
+description: Always sync Quest Builder changes into the portable build the user runs
+alwaysApply: true
+---
+
+# Portable Quest Builder
+
+Користувач запускає **лише portable**-версію. Після будь-яких змін у `quest_builder/` обов’язково копіюй оновлені файли сюди:
+
+`dist/portable/QuestBuilder/runtime/Lib/site-packages/quest_builder/`
+
+- Тримай ту саму відносну структуру (`ui/`, `web_editor/`, тощо).
+- Якщо є застарілий дубль `palette.py` у корені site-packages — оновлюй і його з `ui/palette.py`.
+- За бажанням синхронізуй і `build/windows/QuestBuilder/runtime/Lib/site-packages/quest_builder/`, але **portable — обов’язково**.
+- У фіналі коротко нагадуй перезапустити Quest Builder з portable.
