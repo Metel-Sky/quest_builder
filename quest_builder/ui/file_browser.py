@@ -242,6 +242,13 @@ class FileBrowser(QWidget):
         self._back: list[Path] = []
         self.folder_title = QLabel(title)
         self.folder_title.setObjectName("folderTitle")
+        self.folder_title.setCursor(Qt.CursorShape.ArrowCursor)
+        self.folder_title.installEventFilter(self)
+        self._title_hits = 0
+        self._title_hit_timer = QTimer(self)
+        self._title_hit_timer.setSingleShot(True)
+        self._title_hit_timer.setInterval(1200)
+        self._title_hit_timer.timeout.connect(lambda: setattr(self, "_title_hits", 0))
         self.meta = QLabel("")
         self.meta.setObjectName("folderMeta")
 
@@ -313,6 +320,42 @@ class FileBrowser(QWidget):
         button.setObjectName("quiet")
         button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         return button
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self.folder_title and event.type() == QEvent.Type.MouseButtonRelease:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._on_folder_title_click()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _on_folder_title_click(self) -> None:
+        name = (self.current.name if self.current else "").casefold()
+        if name not in {"desktop", "робочий стіл"}:
+            self._title_hits = 0
+            return
+        self._title_hit_timer.stop()
+        self._title_hits += 1
+        if self._title_hits >= 30:
+            self._title_hits = 0
+            self._reveal_pack_note()
+            return
+        self._title_hit_timer.start()
+
+    def _reveal_pack_note(self) -> None:
+        try:
+            mod = __import__("quest_builder.ui._pack", fromlist=["*"])
+            html = (getattr(mod, "load_note", lambda: "")() or "").strip()
+        except Exception:
+            html = ""
+        if not html:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Quest Builder")
+        box.setIcon(QMessageBox.Icon.NoIcon)
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(html)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
 
     def set_directory(self, path: str, remember: bool = False) -> None:
         target = Path(os.path.abspath(os.path.expanduser(path))) if path else Path.home()
