@@ -46,8 +46,41 @@ def _dark_palette() -> QPalette:
     return palette
 
 
+def _assets_dir() -> Path:
+    """Dev tree or portable QuestBuilder/assets next to runtime/."""
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[1] / "assets",  # repo: quest_builder/assets
+        here.parents[4] / "assets" if len(here.parents) > 4 else None,  # portable root
+        Path(sys.executable).resolve().parent.parent / "assets",
+    ]
+    for path in candidates:
+        if path is None:
+            continue
+        if (path / "quest_builder_icon_256.png").is_file() or (path / "quest_builder_icon.ico").is_file():
+            return path
+    return here.parents[1] / "assets"
+
+
 def _app_icon() -> QIcon:
     icon = QIcon()
+    assets = _assets_dir()
+    loaded = 0
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        path = assets / f"quest_builder_icon_{size}.png"
+        if not path.is_file():
+            continue
+        pix = QPixmap(str(path))
+        if pix.isNull():
+            continue
+        icon.addPixmap(pix)
+        loaded += 1
+    ico = assets / "quest_builder_icon.ico"
+    if ico.is_file():
+        icon.addFile(str(ico))
+        loaded += 1
+    if loaded:
+        return icon
     for size in (16, 24, 32, 48, 64, 128, 256):
         pixmap = QPixmap(size, size)
         pixmap.fill(Qt.GlobalColor.transparent)
@@ -63,14 +96,11 @@ def _app_icon() -> QIcon:
         painter.setPen(QColor("#1b1b1d"))
         font = QFont("Segoe UI")
         font.setBold(True)
-        font.setPixelSize(max(10, int(size * 0.55)))
+        font.setPixelSize(max(9, int(size * 0.42)))
         painter.setFont(font)
-        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "Q")
+        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "QB")
         painter.end()
         icon.addPixmap(pixmap)
-    asset = Path(__file__).resolve().parents[1] / "assets" / "quest_builder_icon_256.png"
-    if asset.is_file():
-        icon.addFile(str(asset))
     return icon
 
 
@@ -90,7 +120,7 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    _set_windows_app_id("QuestBuilder.App")
+    _set_windows_app_id("QuestBuilder.App.QB.v2")
     # QtWebEngine must see these before QApplication exists.
     from quest_builder.ui.media_scheme import register_scheme
 
@@ -110,9 +140,10 @@ def main() -> None:
     app.setFont(font)
     app.setPalette(_dark_palette())
     app.setStyleSheet(STYLESHEET)
-    app.setWindowIcon(_app_icon())
+    icon = _app_icon()
+    app.setWindowIcon(icon)
     window = MainWindow()
-    window.setWindowIcon(app.windowIcon())
+    window.setWindowIcon(icon)
     window.show()
     quest = _startup_quest(sys.argv)
     if quest:

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -93,6 +93,14 @@ class EditorBridge(QObject):
     def clearBlockClipboard(self) -> None:  # noqa: N802
         self.block_clipboard.emit("[]")
 
+    @Slot(int)
+    def scrollChanged(self, y: int) -> None:  # noqa: N802
+        """Viewport scroll — keep on the document without marking dirty."""
+        host = self.parent()
+        setter = getattr(host, "set_scroll_y", None)
+        if callable(setter):
+            setter(int(y or 0))
+
     @Slot(result=str)
     def getBlockClipboard(self) -> str:  # noqa: N802
         host = self.parent()
@@ -100,6 +108,43 @@ class EditorBridge(QObject):
         if callable(getter):
             return str(getter() or "[]")
         return "[]"
+
+    @Slot(result=str)
+    def getQuestContext(self) -> str:  # noqa: N802
+        host = self.parent()
+        getter = getattr(getattr(host, "host", None), "quest_context", None)
+        if callable(getter):
+            try:
+                return json.dumps(getter() or {}, ensure_ascii=False)
+            except Exception:
+                return "{}"
+        return "{}"
+
+    @Slot(str, str)
+    def openMirrorOwner(self, ref_doc: str, ref_block_id: str) -> None:  # noqa: N802
+        host = self.parent()
+        opener = getattr(getattr(host, "host", None), "open_mirror_owner", None)
+        if callable(opener):
+            opener(str(ref_doc or ""), str(ref_block_id or ""))
+
+    @Slot(str, result=str)
+    def resolveMirrorsPayload(self, payload: str) -> str:  # noqa: N802
+        """Re-enrich mirror blocks in a document JSON string."""
+        host = self.parent()
+        root = getattr(host, "_game_project_root", "") or ""
+        try:
+            data = json.loads(payload or "{}")
+        except json.JSONDecodeError:
+            return payload or "{}"
+        if not isinstance(data, dict):
+            return payload or "{}"
+        try:
+            from quest_builder.project import enrich_mirrors
+
+            enrich_mirrors(data, root)
+            return json.dumps(data, ensure_ascii=False)
+        except Exception:
+            return payload or "{}"
 
 
 def _find(blocks: list[Block], bid: str, parent: Block | None = None):
@@ -164,10 +209,12 @@ class WebEditorHost(QWidget):
         self._page_ready = False
         self._pending_load: tuple[dict, str] | None = None
         self._media_base = ""
+        self._game_project_root = ""
         self._thumb_wait: dict[str, list[str]] = {}
         self._play_urls: dict[str, str] = {}
         self._video_overlay: InlineVideoOverlay | None = None
         self._video_playing_id = ""
+        self._video_resize_lock = False
 
         self.bridge = EditorBridge(self)
         self.bridge.changed.connect(self._on_changed)
@@ -178,6 +225,7 @@ class WebEditorHost(QWidget):
         self.bridge.insert_kind.connect(self._on_insert_kind)
         self.bridge.want_checkpoint.connect(lambda: self.host.checkpoint())
         self.bridge.block_clipboard.connect(self._on_block_clipboard)
+        # ffmpeg muted overlay (no Qt Multimedia / no HTML5 H.264).
         self.bridge.want_play_video.connect(self.play_inline_video)
         self.bridge.want_stop_video.connect(self.stop_inline_video)
         self.bridge.want_layout_video.connect(self.layout_inline_video)
@@ -189,6 +237,8 @@ class WebEditorHost(QWidget):
         self._media_handler = MediaSchemeHandler(self)
         self._profile.installUrlSchemeHandler(b"qbmedia", self._media_handler)
         page = QWebEnginePage(self._profile, self.view)
+        # Match window root so square WebEngine ears outside the rounded plate blend.
+        page.setBackgroundColor(QColor("#1b1b1d"))
         self.view.setPage(page)
         settings = self.view.settings()
         settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
@@ -230,6 +280,15 @@ class WebEditorHost(QWidget):
         else:
             self.load_document(self._doc.to_dict(), getattr(self.host, "_media_base", "") or "")
 
+    def set_game_project_root(self, root: str) -> None:
+        next_root = root or ""
+        if next_root == (self._game_project_root or ""):
+            return
+        self._game_project_root = next_root
+        # Re-enrich open document mirrors when project root appears/changes.
+        if self._page_ready and self._doc.blocks:
+            self.load_document(self._doc, self._media_base)
+
     def load_document(self, data: dict | Document, media_base: str = "") -> None:
         self.stop_inline_video(restore=False)
         if isinstance(data, Document):
@@ -239,6 +298,14 @@ class WebEditorHost(QWidget):
             self._doc = Document.from_dict(data)
             payload = self._doc.to_dict()
         self._media_base = media_base or getattr(self.host, "_media_base", "") or ""
+        root = self._game_project_root or getattr(self.host, "game_project_root", "") or ""
+        if root:
+            try:
+                from quest_builder.project import enrich_mirrors
+
+                enrich_mirrors(payload, root)
+            except Exception:
+                pass
         self._thumb_wait.clear()
         self._play_urls.clear()
         if not self._page_ready:
@@ -272,6 +339,9 @@ class WebEditorHost(QWidget):
             self._doc = Document.from_dict(json.loads(payload))
         except (TypeError, ValueError, json.JSONDecodeError):
             return
+        playing = self._video_playing_id
+        if playing and _find(self._doc.blocks, playing) is None:
+            self.stop_inline_video(restore=False)
         notify = getattr(self.host, "notify_changed", None)
         if notify:
             notify()
@@ -314,6 +384,10 @@ class WebEditorHost(QWidget):
         clean = [str(item) for item in ids if item]
         if not clean:
             return
+        if self._video_playing_id in clean:
+            self.stop_inline_video(restore=False)
+        for bid in clean:
+            self._play_urls.pop(bid, None)
         self._run(f"window.editorAPI.deleteBlocks({json.dumps(clean)})")
 
     def insert_block(self, block: Block, path: dict | None = None, index: int | None = None) -> None:
@@ -419,10 +493,8 @@ class WebEditorHost(QWidget):
         source = Path(resolved)
         play_url = ""
         if source.is_file() and source.suffix.lower() in VIDEO_EXT:
-            # Marker for the ▶ button. Actual playback uses Qt Multimedia (H.264),
-            # because stock Qt WebEngine builds ship without proprietary codecs.
+            # Marker for ▶ — playback is Qt Multimedia (WebEngine has no H.264).
             play_url = media_url(source)
-        if play_url:
             self._play_urls[block_id] = play_url
         preview = exported_preview(path, base)
         if preview:
@@ -436,14 +508,12 @@ class WebEditorHost(QWidget):
         thumbs = getattr(self.host, "thumbs", None)
         if thumbs is not None and resolved and source.is_file():
             thumbs.request(resolved)
-            # Play URL only — JS merges and keeps any poster already in cache.
             if play_url:
                 self._push_thumb(block_id, None, play_url=play_url)
             return
         if play_url:
             self._push_thumb(block_id, None, play_url=play_url)
             return
-        # Relative media next to the quest is missing — surface it instead of a blank well.
         self._push_thumb(block_id, None, missing=path or resolved or "файл")
 
     def _thumb_ready(self, path: str, png: str, error: str) -> None:
@@ -482,51 +552,71 @@ class WebEditorHost(QWidget):
         self._video_overlay.play(str(source), block_id)
 
     def layout_inline_video(self, block_id: str, x: float, y: float, w: float, h: float) -> None:
+        if self._video_resize_lock:
+            return
         if not block_id or block_id != self._video_playing_id:
             return
         overlay = self._video_overlay
         if overlay is None or not overlay.isVisible():
             return
-        overlay.setGeometry(
-            max(0, int(x)),
-            max(0, int(y)),
-            max(140, int(w)),
-            max(90, int(h)),
-        )
-        overlay.raise_()
+        view_w = max(1, self.view.width())
+        view_h = max(1, self.view.height())
+        # If the HTML frame left the viewport, tuck the overlay away (don't leave a ghost).
+        if x + w < 0 or y + h < 0 or x > view_w or y > view_h:
+            nx, ny, nw, nh = 0, 0, 1, 1
+        else:
+            nx = max(0, int(x))
+            ny = max(0, int(y))
+            nw = max(140, int(w))
+            nh = max(90, int(h))
+        geo = overlay.geometry()
+        if abs(geo.x() - nx) < 2 and abs(geo.y() - ny) < 2 and abs(geo.width() - nw) < 2 and abs(geo.height() - nh) < 2:
+            return
+        overlay.setGeometry(nx, ny, nw, nh)
 
     def stop_inline_video(self, *, restore: bool = True) -> None:
         overlay = self._video_overlay
         block_id = self._video_playing_id
         self._video_playing_id = ""
+        self._video_resize_lock = False
         if overlay is not None:
             overlay.stop(emit_closed=False)
         if restore and block_id:
-            self._run(f"window.applyMediaToFrame && window.applyMediaToFrame({json.dumps(block_id)});")
+            self._run(
+                "window.endPlayingMedia && "
+                f"window.endPlayingMedia({json.dumps(block_id)});"
+            )
 
     def _on_inline_video_closed(self, block_id: str) -> None:
         self._video_playing_id = ""
+        self._video_resize_lock = False
         if block_id:
-            self._run(f"window.applyMediaToFrame && window.applyMediaToFrame({json.dumps(block_id)});")
+            self._run(
+                "window.endPlayingMedia && "
+                f"window.endPlayingMedia({json.dumps(block_id)});"
+            )
 
     def _on_inline_video_resized(self, block_id: str, width: int) -> None:
-        """Live-sync HTML frame width while the Qt player grip is dragged."""
+        """Remember width in the doc while dragging — no HTML/JS until release."""
         if not block_id or block_id != self._video_playing_id:
             return
+        self._video_resize_lock = True
         width = max(100, min(1100, int(width)))
         hit = _find(self._doc.blocks, block_id)
         if hit is not None:
             hit[0].media_width = width
-        self._run(
-            "window.setPlayingMediaWidth && "
-            f"window.setPlayingMediaWidth({json.dumps(block_id)}, {int(width)});"
-        )
 
     def _on_inline_video_resize_finished(self, block_id: str, width: int) -> None:
         self._on_inline_video_resized(block_id, width)
+        self._video_resize_lock = False
         if not block_id or block_id != self._video_playing_id:
             return
-        # One undo step for the finished drag; mark the quest dirty.
+        width = max(100, min(1100, int(width)))
+        # One DOM sync after the drag — live updates during drag made playback stutter.
+        self._run(
+            "window.setPlayingMediaWidth && "
+            f"window.setPlayingMediaWidth({json.dumps(block_id)}, {int(width)}, true);"
+        )
         checkpoint = getattr(self.host, "checkpoint", None)
         if callable(checkpoint):
             checkpoint()

@@ -1,15 +1,80 @@
 (() => {
   "use strict";
 
-  const LEVEL_COLORS = ["#E6C229", "#F08A24", "#E23B2F", "#C41E3A", "#8E1B3A"];
-  const RAIL_W = 5;
-  const RAIL_GAP = 8;
+  /* Nest rails: blue → cyan → turquoise → green → yellow → orange → red */
+  const LEVEL_COLORS = [
+    "#2F6BFF",
+    "#1EB8FF",
+    "#1AD4C4",
+    "#2FCF4A",
+    "#F0D000",
+    "#FF8A1A",
+    "#FF3B2E",
+  ];
+  const RAIL_W = 1;
+  const RAIL_GAP = 10;
+  /** Must match --nest-gutter in editor.css */
+  const NEST_GUTTER = 12;
+
+  function nestRailColor(depth) {
+    const idx = Math.min(Math.max(0, Number(depth) - 1), LEVEL_COLORS.length - 1);
+    return LEVEL_COLORS[idx];
+  }
+
+  function hexToRgba(hex, alpha) {
+    const raw = String(hex || "").replace("#", "");
+    const full =
+      raw.length === 3
+        ? raw
+            .split("")
+            .map((c) => c + c)
+            .join("")
+        : raw;
+    const n = parseInt(full, 16);
+    if (!Number.isFinite(n)) return `rgba(230, 194, 41, ${alpha})`;
+    const r = (n >> 16) & 255;
+    const g = (n >> 8) & 255;
+    const b = n & 255;
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+
+  function paintNestRail(col, depth) {
+    if (!col) return;
+    col.style.setProperty("--nest-rail", hexToRgba(nestRailColor(depth), 0.5));
+  }
+
+  /** Align nest branches to each block's real handle (esp. tall media). */
+  function layoutNestBranches() {
+    const nestPad = 8;
+    document.querySelectorAll(".column.nested > .block").forEach((block) => {
+      const handle = block.querySelector(":scope > .handle");
+      if (!handle) return;
+      const y = handle.offsetTop + handle.offsetHeight / 2;
+      // Stop at the left edge of the handle — do not cover the six dots.
+      const w = Math.max(0, nestPad + handle.offsetLeft);
+      block.style.setProperty("--nest-branch-y", `${Math.round(y * 10) / 10}px`);
+      block.style.setProperty("--nest-branch-w", `${Math.max(0, Math.round(w))}px`);
+    });
+  }
+
+  let nestLayoutRaf = 0;
+  function scheduleNestLayout() {
+    if (nestLayoutRaf) cancelAnimationFrame(nestLayoutRaf);
+    nestLayoutRaf = requestAnimationFrame(() => {
+      nestLayoutRaf = requestAnimationFrame(() => {
+        nestLayoutRaf = 0;
+        layoutNestBranches();
+      });
+    });
+  }
   const FG = {
-    gray: "#9B9A97",
-    brown: "#BA856F",
+    gray: "#C2C1BE",
+    brown: "#A05A32",
     orange: "#FFA344",
     yellow: "#FFDC49",
-    green: "#4DAB9A",
+    green: "#3DCF5A",
+    lime: "#B5E04A",
+    turquoise: "#2EC4B6",
     blue: "#529CCA",
     purple: "#9A6DD7",
     pink: "#E255A1",
@@ -21,6 +86,8 @@
     ["orange", "Помаранчевий"],
     ["yellow", "Жовтий"],
     ["green", "Зелений"],
+    ["lime", "Салатовий"],
+    ["turquoise", "Бірюзовий"],
     ["blue", "Синій"],
     ["purple", "Фіолетовий"],
     ["pink", "Рожевий"],
@@ -32,6 +99,8 @@
     orange: "#5C3B1F",
     yellow: "#564328",
     green: "#1F3D32",
+    lime: "#2C3A18",
+    turquoise: "#163A38",
     blue: "#1B3448",
     purple: "#3C2D49",
     pink: "#4A2C3A",
@@ -51,7 +120,7 @@
     ["columns", "2 колонки"],
   ];
 
-  /** @type {{version:number,title:string,blocks:any[]}} */
+  /** @type {{version:number,title:string,blocks:any[],scroll_y?:number}} */
   let doc = { version: 1, title: "", blocks: [] };
   let mediaBase = "";
   /** @type {string[]} */
@@ -61,6 +130,8 @@
   let suppress = false;
   let dragIds = null;
   let dropTarget = null;
+  let scrollTimer = 0;
+  let restoreScrollTimer = 0;
   /** @type {Record<string,{url:string,kind:string,playUrl:string,missing:string}>} */
   const mediaCache = Object.create(null);
 
@@ -79,6 +150,65 @@
   function emitChange() {
     if (suppress || !bridge) return;
     bridge.documentChanged(JSON.stringify(doc));
+  }
+
+  function scrollRoot() {
+    return document.getElementById("canvas-scroll") || document.scrollingElement || document.documentElement;
+  }
+
+  function currentScrollY() {
+    const el = scrollRoot();
+    return Math.max(
+      0,
+      Math.round(
+        (el && el.scrollTop) ||
+          window.scrollY ||
+          document.documentElement.scrollTop ||
+          document.body.scrollTop ||
+          0
+      )
+    );
+  }
+
+  function noteScroll() {
+    const y = currentScrollY();
+    doc.scroll_y = y;
+    if (!bridge || typeof bridge.scrollChanged !== "function") return;
+    bridge.scrollChanged(y);
+  }
+
+  function scheduleNoteScroll() {
+    if (suppress) return;
+    if (scrollTimer) clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = 0;
+      noteScroll();
+    }, 80);
+  }
+
+  function restoreScroll() {
+    const y = Math.max(0, Math.round(Number(doc.scroll_y) || 0));
+    if (!y) return;
+    const apply = () => {
+      const el = scrollRoot();
+      if (el && el !== document.documentElement && el !== document.body) {
+        el.scrollTop = y;
+        return;
+      }
+      window.scrollTo(0, y);
+      if (document.documentElement) document.documentElement.scrollTop = y;
+      if (document.body) document.body.scrollTop = y;
+    };
+    apply();
+    requestAnimationFrame(() => {
+      apply();
+      if (restoreScrollTimer) clearTimeout(restoreScrollTimer);
+      restoreScrollTimer = setTimeout(() => {
+        apply();
+        // One more pass after open dropdowns / media settle.
+        restoreScrollTimer = setTimeout(apply, 180);
+      }, 40);
+    });
   }
 
   function emitSelection() {
@@ -357,45 +487,356 @@
     host.appendChild(btn);
   }
 
+  function hydrateTime(host) {
+    if (!host || host.dataset.wired === "1") return;
+    host.dataset.wired = "1";
+    host.contentEditable = "false";
+    host.classList.add("qb-time-ctl");
+    const presets = ["10", "20", "30", "40", "50", "60"];
+    const options = [...presets, "…"];
+    let value = String(host.dataset.value || "").trim();
+    let customMode = !!value && !presets.includes(value);
+
+    host.innerHTML = "";
+    host.addEventListener("mousedown", (ev) => ev.stopPropagation());
+
+    const field = document.createElement("input");
+    field.type = "text";
+    field.inputMode = "numeric";
+    field.maxLength = 4;
+    field.className = "qb-time-btn";
+    field.autocomplete = "off";
+    field.spellcheck = false;
+
+    const syncField = () => {
+      field.readOnly = !customMode;
+      field.classList.toggle("is-edit", customMode);
+      field.classList.toggle("is-set", !!value);
+      if (customMode) {
+        field.value = value;
+        field.placeholder = "…";
+        field.title = "Своє значення (хв)";
+      } else {
+        field.value = value || "…";
+        field.placeholder = "";
+        field.title = value ? `${value} хв` : "Оберіть хвилини";
+      }
+    };
+    syncField();
+
+    field.addEventListener("mousedown", (e) => {
+      if (customMode) e.stopPropagation();
+    });
+    field.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (customMode) return;
+      ev.preventDefault();
+      if (host.querySelector(".qb-time-ribbon")) {
+        closeRibbon();
+        return;
+      }
+      openRibbon();
+    });
+    field.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (host.querySelector(".qb-time-ribbon")) {
+        closeRibbon();
+        return;
+      }
+      openRibbon();
+    });
+    field.addEventListener("input", () => {
+      if (!customMode) return;
+      const raw = field.value.replace(/\D/g, "").slice(0, 4);
+      field.value = raw;
+      value = raw;
+      host.dataset.value = raw;
+      notifyWidgetEdit(host);
+    });
+    field.addEventListener("keydown", (e) => {
+      if (!customMode) return;
+      if (e.key === "Enter" || e.key === "Escape") {
+        e.preventDefault();
+        field.blur();
+      }
+    });
+
+    const closeRibbon = () => {
+      host.querySelectorAll(".qb-time-ribbon").forEach((p) => p.remove());
+    };
+
+    const applyOpt = (opt, { keepOpen = false } = {}) => {
+      if (opt === "…") {
+        customMode = true;
+        if (!value || presets.includes(value)) value = "";
+        host.dataset.value = value;
+        syncField();
+        notifyWidgetEdit(host);
+        if (!keepOpen) {
+          closeRibbon();
+          setTimeout(() => {
+            field.focus();
+            field.select();
+          }, 0);
+        }
+        return;
+      }
+      customMode = false;
+      value = opt;
+      host.dataset.value = opt;
+      syncField();
+      notifyWidgetEdit(host);
+      if (!keepOpen) closeRibbon();
+    };
+
+    const openRibbon = () => {
+      closeRibbon();
+      const ribbon = document.createElement("div");
+      ribbon.className = "qb-time-ribbon";
+      ribbon.tabIndex = 0;
+      ribbon.addEventListener("mousedown", (e) => e.stopPropagation());
+
+      const markSelected = () => {
+        ribbon.querySelectorAll(".qb-time-ribbon-item").forEach((el) => {
+          const opt = el.dataset.opt;
+          const on =
+            opt === "…"
+              ? customMode || !value || !presets.includes(value)
+              : !customMode && value === opt;
+          el.classList.toggle("is-on", on);
+        });
+      };
+
+      options.forEach((opt) => {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "qb-time-ribbon-item";
+        item.dataset.opt = opt;
+        item.textContent = opt;
+        item.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          applyOpt(opt);
+        });
+        ribbon.appendChild(item);
+      });
+
+      markSelected();
+      host.appendChild(ribbon);
+      ribbon.focus();
+
+      ribbon.addEventListener("keydown", (e) => {
+        const items = [...ribbon.querySelectorAll(".qb-time-ribbon-item")];
+        let cur = items.findIndex((el) => el.classList.contains("is-on"));
+        if (cur < 0) cur = 0;
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const next =
+            e.key === "ArrowDown"
+              ? Math.min(items.length - 1, cur + 1)
+              : Math.max(0, cur - 1);
+          applyOpt(items[next].dataset.opt, { keepOpen: true });
+          markSelected();
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          closeRibbon();
+          if (customMode) {
+            setTimeout(() => {
+              field.focus();
+              field.select();
+            }, 0);
+          }
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          closeRibbon();
+        }
+      });
+
+      const onDoc = (e) => {
+        if (host.contains(e.target)) return;
+        closeRibbon();
+        document.removeEventListener("mousedown", onDoc, true);
+      };
+      setTimeout(() => document.addEventListener("mousedown", onDoc, true), 0);
+    };
+
+    host.appendChild(field);
+  }
+
+  function fitStatItemWidth(input) {
+    if (!input) return;
+    const sample = input.value || input.placeholder || "";
+    const len = Math.max(sample.length, 1);
+    input.style.width = `${len}ch`;
+  }
+
   function hydrateStat(host) {
     if (!host || host.dataset.wired === "1") return;
     host.dataset.wired = "1";
     host.contentEditable = "false";
     host.classList.add("qb-stat-ctl");
-    let op = host.dataset.op || "+";
-    if (!["+", "-", "="].includes(op)) op = "+";
-    const a = host.dataset.a || "";
+    const statKey = (host.dataset.stat || "").toLowerCase();
     host.innerHTML = "";
-    const sel = document.createElement("select");
-    sel.className = "qb-stat-op";
-    ["+", "-", "="].forEach((symbol) => {
-      const opt = document.createElement("option");
-      opt.value = symbol;
-      opt.textContent = symbol;
-      if (symbol === op) opt.selected = true;
-      sel.appendChild(opt);
+
+    // item: pink label outside; gray plaque = text only, grows with content.
+    if (statKey === "item" || host.classList.contains("qb-stat-item-ctl")) {
+      host.classList.add("qb-stat-item-ctl");
+      const cell = document.createElement("span");
+      cell.className = "qb-stat-cell qb-stat-item-cell";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "qb-stat-item-text";
+      input.spellcheck = false;
+      input.value = host.dataset.item || "";
+      input.placeholder = "…";
+      input.title = "Назва item";
+      input.addEventListener("mousedown", (ev) => ev.stopPropagation());
+      input.addEventListener("click", (ev) => ev.stopPropagation());
+      input.addEventListener("input", () => {
+        host.dataset.item = (input.value || "").trim();
+        fitStatItemWidth(input);
+        notifyWidgetEdit(host);
+      });
+      fitStatItemWidth(input);
+      cell.appendChild(input);
+      host.appendChild(cell);
+      return;
+    }
+
+    let op = host.dataset.op || "+";
+    if (op !== "+" && op !== "-") op = "+";
+    host.dataset.op = op;
+    const a = host.dataset.a || "";
+    const maxDigits = statKey === "money" ? 5 : 3;
+
+    const cell = document.createElement("span");
+    cell.className = "qb-stat-cell";
+
+    const opWrap = document.createElement("span");
+    opWrap.className = "qb-stat-op-wrap";
+
+    const opBtn = document.createElement("button");
+    opBtn.type = "button";
+    opBtn.className = "qb-stat-op-btn";
+    opBtn.textContent = op;
+    opBtn.title = "Знак значення";
+    opBtn.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
     });
-    sel.addEventListener("mousedown", (ev) => ev.stopPropagation());
-    sel.addEventListener("change", () => {
-      host.dataset.op = sel.value || "+";
-      notifyWidgetEdit(host);
+
+    const closePop = () => {
+      opWrap.classList.remove("is-open");
+      opWrap.querySelectorAll(".qb-stat-op-menu").forEach((p) => p.remove());
+    };
+
+    const openPop = () => {
+      closePop();
+      // Narrow plaque under the sign column only (mock): other sign + divider.
+      const other = op === "+" ? "-" : "+";
+      const menu = document.createElement("div");
+      menu.className = "qb-stat-op-menu";
+      menu.addEventListener("mousedown", (e) => e.stopPropagation());
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "qb-stat-op-opt";
+      btn.textContent = other;
+      btn.title = other === "-" ? "Мінус" : "Плюс";
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        op = other;
+        host.dataset.op = other;
+        opBtn.textContent = other;
+        closePop();
+        notifyWidgetEdit(host);
+      });
+      menu.appendChild(btn);
+
+      opWrap.classList.add("is-open");
+      opWrap.appendChild(menu);
+      const onDoc = (e) => {
+        if (opWrap.contains(e.target)) return;
+        closePop();
+        document.removeEventListener("mousedown", onDoc, true);
+      };
+      setTimeout(() => document.addEventListener("mousedown", onDoc, true), 0);
+    };
+
+    opBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (opWrap.querySelector(".qb-stat-op-menu")) {
+        closePop();
+        return;
+      }
+      openPop();
     });
+
+    // Hide the hanging plaque when the cursor leaves it.
+    opWrap.addEventListener("mouseleave", () => {
+      closePop();
+    });
+
+    opWrap.appendChild(opBtn);
+
     const input = document.createElement("input");
     input.type = "text";
     input.inputMode = "numeric";
-    input.maxLength = 3;
+    input.maxLength = maxDigits;
     input.className = "qb-stat-num";
-    input.value = a;
-    input.placeholder = "000";
+    if (maxDigits > 3) input.classList.add("is-wide");
+    input.value = String(a).replace(/\D/g, "").slice(0, maxDigits);
+    input.placeholder = "0";
+    input.title = `Значення (до ${maxDigits} цифр)`;
     input.addEventListener("mousedown", (ev) => ev.stopPropagation());
     input.addEventListener("click", (ev) => ev.stopPropagation());
     input.addEventListener("input", () => {
-      input.value = input.value.replace(/\D/g, "").slice(0, 3);
+      input.value = input.value.replace(/\D/g, "").slice(0, maxDigits);
       host.dataset.a = input.value;
       notifyWidgetEdit(host);
     });
-    host.appendChild(sel);
-    host.appendChild(input);
+
+    cell.appendChild(opWrap);
+    cell.appendChild(input);
+    host.appendChild(cell);
+  }
+
+  const STAT_CATALOG = [
+    { key: "energy", label: "Енергія" },
+    { key: "lust", label: "Хтивість" },
+    { key: "relationship", label: "Відносини" },
+    { key: "behavior", label: "Поведінка" },
+    { key: "arousal", label: "Збудження" },
+    { key: "money", label: "Гроші" },
+    { key: "item", label: "item" },
+  ];
+
+  function makeStatUnitHtml(key, label, bag) {
+    const pink = "#e255a1";
+    const safeKey = String(key || "").replace(/"/g, "");
+    const safeBag = String(bag || "owner").replace(/"/g, "");
+    const text = /:$/.test(label) ? label : `${label}:`;
+    const name =
+      `<span class="qb-stat-label" style="color:${pink};"><b>${text}</b></span>`;
+    let ctl;
+    if (key === "item") {
+      ctl =
+        `<span class="qb-stat-ctl qb-stat-item-ctl" contenteditable="false" ` +
+        `data-stat="item" data-bag="${safeBag}" data-item=""></span>`;
+    } else {
+      const sign = key === "energy" ? "-" : "+";
+      ctl =
+        `<span class="qb-stat-ctl" contenteditable="false" ` +
+        `data-stat="${safeKey}" data-bag="${safeBag}" ` +
+        `data-op="${sign}" data-a="" data-item=""></span>`;
+    }
+    return (
+      `<span class="qb-stat-unit" contenteditable="false" ` +
+      `data-stat-key="${safeKey}">${name}${ctl}</span>`
+    );
   }
 
   function removeStatUnit(unit) {
@@ -407,6 +848,269 @@
       host.dispatchEvent(new InputEvent("input", { bubbles: true }));
       notifyWidgetEdit(host);
     }
+  }
+
+  function bagPresentStatKeys(bagEl) {
+    if (!bagEl) return new Set();
+    return new Set(
+      [...bagEl.querySelectorAll(".qb-stat-unit")].map(
+        (u) => u.dataset.statKey || u.querySelector(".qb-stat-ctl")?.dataset.stat || ""
+      ).filter(Boolean)
+    );
+  }
+
+  function findStatBag(root, bag) {
+    if (!root) return null;
+    return (
+      root.querySelector(`.qb-stat-bag[data-bag="${bag}"]`) ||
+      root.closest?.(".text, .note")?.querySelector(`.qb-stat-bag[data-bag="${bag}"]`) ||
+      null
+    );
+  }
+
+  function appendStatToBag(root, bag, key, label) {
+    const host = root.closest?.(".text, .note, .item-text") || root;
+    let bagEl = findStatBag(host, bag);
+    if (!bagEl) {
+      bagEl = document.createElement("span");
+      bagEl.className = "qb-stat-bag";
+      bagEl.dataset.bag = bag;
+      const addBtn = host.querySelector(`.qb-stat-add[data-bag="${bag}"], .stat-add[data-bag="${bag}"]`);
+      if (addBtn) addBtn.after(bagEl);
+      else host.appendChild(bagEl);
+    }
+    if (key !== "item" && bagPresentStatKeys(bagEl).has(key)) return;
+    const wrap = document.createElement("span");
+    wrap.innerHTML = makeStatUnitHtml(key, label, bag);
+    const unit = wrap.firstElementChild;
+    if (!unit) return;
+    if (bagEl.childNodes.length) {
+      bagEl.appendChild(document.createTextNode("\u00a0\u00a0"));
+    }
+    bagEl.appendChild(unit);
+    hydrateWidgets(unit);
+    hydrateStatItemFields(host);
+    host.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    notifyWidgetEdit(host);
+  }
+
+  function openStatAddMenu(x, y, root, bag) {
+    document.querySelectorAll(".chip-menu, .stat-pick-menu").forEach((m) => m.remove());
+    const host = root.closest?.(".text, .note, .item-text") || root;
+    const bagEl = findStatBag(host, bag);
+    const present = bagPresentStatKeys(bagEl);
+    const menu = document.createElement("div");
+    menu.className = "chip-menu block-menu stat-pick-menu";
+    STAT_CATALOG.forEach(({ key, label }) => {
+      if (key !== "item" && present.has(key)) return;
+      const row = document.createElement("div");
+      row.className = "stat-pick-row";
+      const name = document.createElement("span");
+      name.className = "stat-pick-name";
+      name.textContent = label;
+      const plus = document.createElement("button");
+      plus.type = "button";
+      plus.className = "stat-pick-add";
+      plus.textContent = "+";
+      plus.title = `Додати «${label}»`;
+      plus.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        menu.remove();
+        appendStatToBag(host, bag, key, label);
+      });
+      row.appendChild(name);
+      row.appendChild(plus);
+      menu.appendChild(row);
+    });
+    if (!menu.childNodes.length) {
+      const empty = document.createElement("div");
+      empty.className = "stat-pick-empty";
+      empty.textContent = "Усі стати вже додані";
+      menu.appendChild(empty);
+    }
+    document.body.appendChild(menu);
+    menu.style.left = `${Math.min(x, window.innerWidth - (menu.offsetWidth || 180) - 8)}px`;
+    menu.style.top = `${Math.min(y, window.innerHeight - (menu.offsetHeight || 120) - 8)}px`;
+    const close = (ev) => {
+      if (menu.contains(ev.target)) return;
+      menu.remove();
+      document.removeEventListener("mousedown", close, true);
+    };
+    setTimeout(() => document.addEventListener("mousedown", close, true), 0);
+  }
+
+  function makeStatAddControl(bag) {
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "button-add stat-add";
+    add.dataset.bag = bag;
+    add.textContent = "+";
+    add.title = bag === "alex" ? "Додати стат для Alex" : "Додати стат для Owner";
+    add.contentEditable = "false";
+    add.tabIndex = -1;
+    add.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    add.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const root = add.closest(".text, .note, .item-text") || add.parentElement;
+      openStatAddMenu(ev.clientX, ev.clientY, root, bag);
+    });
+    return add;
+  }
+
+  function placeAfterClosingParen(person, node) {
+    // Insert node right after the «)» that follows the person name (never inside).
+    // Always leave exactly one space between «)» and the + button.
+    let walk = person.nextSibling;
+    while (walk && walk.nodeType === Node.TEXT_NODE) {
+      const text = walk.nodeValue || "";
+      const idx = text.indexOf(")");
+      if (idx >= 0) {
+        const before = text.slice(0, idx + 1);
+        const after = text.slice(idx + 1).replace(/^\s*/, "");
+        walk.nodeValue = before + " ";
+        if (after) {
+          walk.parentNode.insertBefore(document.createTextNode(after), walk.nextSibling);
+        }
+        walk.after(node);
+        return;
+      }
+      walk = walk.nextSibling;
+    }
+    person.after(document.createTextNode(") "));
+    person.nextSibling.after(node);
+  }
+
+  function ensureOneSpaceBeforeStatAdd(btn) {
+    if (!btn) return;
+    const prev = btn.previousSibling;
+    if (prev && prev.nodeType === Node.TEXT_NODE) {
+      const text = prev.nodeValue || "";
+      const idx = text.lastIndexOf(")");
+      if (idx >= 0) {
+        const before = text.slice(0, idx + 1);
+        const rest = text.slice(idx + 1).replace(/^\s+/, "");
+        prev.nodeValue = before + " ";
+        if (rest) {
+          btn.before(document.createTextNode(rest));
+        }
+        return;
+      }
+      if (!/\s$/.test(text)) prev.nodeValue = `${text} `;
+      else prev.nodeValue = text.replace(/\s+$/, " ");
+      return;
+    }
+    btn.before(document.createTextNode(" "));
+  }
+
+  function ensureStatAdders(root) {
+    if (!root) return;
+    root.querySelectorAll(".qb-stat-add").forEach((slot) => {
+      const bag = slot.dataset.bag || "owner";
+      if (slot.matches("button.stat-add")) return;
+      const add = makeStatAddControl(bag);
+      slot.replaceWith(add);
+      ensureOneSpaceBeforeStatAdd(add);
+    });
+    // Restore missing + after save that stripped them (bags still present).
+    root.querySelectorAll(".qb-stat-bag[data-bag]").forEach((bagEl) => {
+      const bag = bagEl.dataset.bag || "owner";
+      if (root.querySelector(`.stat-add[data-bag="${bag}"], .qb-stat-add[data-bag="${bag}"]`)) {
+        const existing = root.querySelector(
+          `.stat-add[data-bag="${bag}"], .qb-stat-add[data-bag="${bag}"]`
+        );
+        ensureOneSpaceBeforeStatAdd(existing);
+        return;
+      }
+      const add = makeStatAddControl(bag);
+      if (bag === "alex") {
+        const person = root.querySelector(".qb-person-name");
+        if (person) placeAfterClosingParen(person, add);
+        else bagEl.before(add);
+        ensureOneSpaceBeforeStatAdd(add);
+      } else {
+        const label = root.querySelector(".qb-stat-bag-label");
+        if (label) {
+          // Prefer right after «(Owner)» closing paren / label.
+          let walk = label.nextSibling;
+          let placed = false;
+          while (walk && walk.nodeType === Node.TEXT_NODE) {
+            const text = walk.nodeValue || "";
+            const idx = text.indexOf(")");
+            if (idx >= 0) {
+              const before = text.slice(0, idx + 1);
+              const after = text.slice(idx + 1).replace(/^\s*/, "");
+              walk.nodeValue = before + " ";
+              if (after) {
+                walk.parentNode.insertBefore(
+                  document.createTextNode(after),
+                  walk.nextSibling
+                );
+              }
+              walk.after(add);
+              placed = true;
+              break;
+            }
+            walk = walk.nextSibling;
+          }
+          if (!placed) label.after(add);
+          ensureOneSpaceBeforeStatAdd(add);
+        } else {
+          bagEl.before(add);
+          ensureOneSpaceBeforeStatAdd(add);
+        }
+      }
+    });
+    // Legacy single-group blocks: one + after «)» if bags missing.
+    if (!root.querySelector(".qb-stat-bag, .stat-add, .qb-stat-add")) {
+      if (!root.querySelector(".qb-stat-unit, .qb-stat-ctl")) return;
+      if (root.querySelector(".stat-add")) return;
+      const person = root.querySelector(".qb-person-name");
+      if (!person) return;
+      const add = makeStatAddControl("alex");
+      const bagEl = document.createElement("span");
+      bagEl.className = "qb-stat-bag";
+      bagEl.dataset.bag = "alex";
+      const units = [...root.querySelectorAll(".qb-stat-unit")];
+      units.forEach((u) => {
+        const ctl = u.querySelector(".qb-stat-ctl");
+        if (ctl && !ctl.dataset.bag) ctl.dataset.bag = "alex";
+        bagEl.appendChild(u);
+      });
+      placeAfterClosingParen(person, add);
+      add.after(bagEl);
+    }
+  }
+
+  function hydrateStatItemFields(root) {
+    // Legacy pink name inputs → migrate text into ctl and drop the old field.
+    if (!root) return;
+    root.querySelectorAll(".qb-stat-item-name").forEach((input) => {
+      const unit = input.closest(".qb-stat-unit");
+      const ctl = unit?.querySelector(".qb-stat-ctl");
+      const val = (input.value || "").trim();
+      if (ctl && val && !ctl.dataset.item) ctl.dataset.item = val;
+      const wrap = input.closest(".qb-stat-item-wrap");
+      if (wrap) {
+        const pink = "#e255a1";
+        const label = document.createElement("span");
+        label.className = "qb-stat-label";
+        label.style.color = pink;
+        label.innerHTML = "<b>item:</b>";
+        wrap.replaceWith(label);
+      } else {
+        input.remove();
+      }
+      if (ctl) {
+        ctl.classList.add("qb-stat-item-ctl");
+        ctl.dataset.stat = "item";
+        delete ctl.dataset.wired;
+      }
+    });
   }
 
   function openStatUnitMenu(x, y, unit) {
@@ -463,17 +1167,6 @@
   function hydrateStatUnits(root) {
     root.querySelectorAll(".qb-stat-unit").forEach((unit) => {
       unit.contentEditable = "false";
-      if (unit.dataset.menuWired === "1") {
-        /* already has context menu */
-      } else {
-        unit.dataset.menuWired = "1";
-        unit.title = unit.title || "ПКМ — видалити параметр";
-        unit.addEventListener("contextmenu", (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          openStatUnitMenu(ev.clientX, ev.clientY, unit);
-        });
-      }
       const label = unit.querySelector(".qb-stat-label");
       if (label && label.getAttribute("contenteditable") === "true") {
         label.addEventListener("mousedown", (ev) => ev.stopPropagation());
@@ -486,13 +1179,19 @@
     if (!root) return;
     root.querySelectorAll(".qb-days").forEach(hydrateDays);
     root.querySelectorAll(".qb-period").forEach(hydratePeriod);
+    root.querySelectorAll(".qb-time-ctl").forEach(hydrateTime);
     root.querySelectorAll(".qb-stat-ctl").forEach(hydrateStat);
     hydrateStatUnits(root);
+    hydrateStatItemFields(root);
+    ensureStatAdders(root);
   }
 
   function freezeWidgets(root) {
     if (!root) return;
     root.querySelectorAll(".qb-period-pop").forEach((pop) => pop.remove());
+    root.querySelectorAll(".qb-stat-op-pop, .qb-stat-op-menu").forEach((pop) => pop.remove());
+    root.querySelectorAll(".qb-stat-op-wrap.is-open").forEach((el) => el.classList.remove("is-open"));
+    root.querySelectorAll(".qb-time-ribbon").forEach((pop) => pop.remove());
     root.querySelectorAll(".qb-days").forEach((host) => {
       const on = [...host.querySelectorAll(".qb-day-chip.is-on")].map((b) => b.dataset.day);
       host.dataset.selected = on.join(",");
@@ -503,15 +1202,42 @@
       host.replaceChildren();
       host.removeAttribute("data-wired");
     });
+    root.querySelectorAll(".qb-time-ctl").forEach((host) => {
+      const field = host.querySelector(".qb-time-btn");
+      if (field) {
+        const raw = String(field.value || "").replace(/\D/g, "").slice(0, 4);
+        if (raw) host.dataset.value = raw;
+        else if (!field.classList.contains("is-edit")) {
+          /* keep existing dataset or empty */
+        } else {
+          host.dataset.value = "";
+        }
+      }
+      host.replaceChildren();
+      host.removeAttribute("data-wired");
+    });
     root.querySelectorAll(".qb-stat-ctl").forEach((host) => {
-      const sel = host.querySelector("select.qb-stat-op");
+      const opBtn = host.querySelector(".qb-stat-op-btn");
       const num = host.querySelector(".qb-stat-num");
-      if (sel) host.dataset.op = sel.value || "+";
-      else if (!host.dataset.op) host.dataset.op = "+";
+      const itemText = host.querySelector(".qb-stat-item-text");
+      if (opBtn && (opBtn.textContent === "+" || opBtn.textContent === "-")) {
+        host.dataset.op = opBtn.textContent;
+      } else if (!host.dataset.op && !host.classList.contains("qb-stat-item-ctl")) {
+        host.dataset.op = "+";
+      }
       if (num) host.dataset.a = num.value || "";
+      if (itemText) host.dataset.item = (itemText.value || "").trim();
       delete host.dataset.b;
       host.replaceChildren();
       host.removeAttribute("data-wired");
+    });
+    // Turn live + buttons back into placeholders so markdown stays stable.
+    root.querySelectorAll("button.stat-add").forEach((btn) => {
+      const slot = document.createElement("span");
+      slot.className = "qb-stat-add";
+      slot.contentEditable = "false";
+      slot.dataset.bag = btn.dataset.bag || "owner";
+      btn.replaceWith(slot);
     });
   }
 
@@ -572,6 +1298,9 @@
       node.classList?.contains("quest-if") ||
       node.classList?.contains("qb-stat-unit") ||
       node.classList?.contains("qb-stat-ctl") ||
+      node.classList?.contains("qb-stat-values") ||
+      node.classList?.contains("qb-time-ctl") ||
+      node.classList?.contains("qb-time-unit") ||
       node.classList?.contains("button-add")
     ) {
       return;
@@ -1183,7 +1912,7 @@
     if (!sel || !sel.rangeCount || sel.isCollapsed) return false;
     if (!el.contains(sel.anchorNode) && !el.contains(sel.focusNode)) return false;
     const range = sel.getRangeAt(0);
-    const nodes = el.querySelectorAll(".quest-button, .quest-if, .button-add");
+    const nodes = el.querySelectorAll(".quest-button, .quest-if, .button-add, .stat-add, .qb-stat-unit, .qb-stat-add");
     for (const node of nodes) {
       try {
         if (range.intersectsNode(node)) return true;
@@ -1374,22 +2103,68 @@
   }
 
   function serializeTitleNodes(el) {
-    return Array.from(el.childNodes)
-      .map((node) => {
-        if (node.nodeType === 1) {
-          if (node.classList.contains("button-add")) return "";
-          if (node.classList.contains("quest-button")) {
-            let label = (node.textContent || "").replace(/\s+/g, " ").trim();
-            if (!label) label = (node.dataset.prevLabel || "").trim();
-            if (!label) label = "Кнопка";
-            return `**${label}**`;
-          }
-          if (node.classList.contains("quest-if")) return serializeIfChip(node);
-          return node.textContent || "";
-        }
-        return node.textContent || "";
-      })
-      .join("");
+    if (!el) return "";
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll(".button-add").forEach((node) => node.remove());
+    clone.querySelectorAll(".quest-if").forEach((chip) => {
+      chip.replaceWith(document.createTextNode(serializeIfChip(chip)));
+    });
+    clone.querySelectorAll(".quest-button").forEach((chip) => {
+      let label = (chip.textContent || "").replace(/\s+/g, " ").trim();
+      if (!label) label = (chip.dataset.prevLabel || "").trim();
+      if (!label) label = "Кнопка";
+      chip.replaceWith(document.createTextNode(`**${label}**`));
+    });
+    // Keep selection colors: <font color> / rgb() → <span style="color:#HEX">.
+    clone.querySelectorAll("font[color], [style*='color']").forEach((node) => {
+      if (node.classList?.contains("quest-button") || node.classList?.contains("quest-if")) return;
+      const raw = node.getAttribute("color") || node.style?.color || "";
+      const hex = cssColorToHex(raw);
+      if (!hex) return;
+      if (node.tagName === "FONT") {
+        const span = document.createElement("span");
+        span.style.color = hex;
+        while (node.firstChild) span.appendChild(node.firstChild);
+        node.replaceWith(span);
+      } else {
+        node.style.color = hex;
+      }
+    });
+    let html = clone.innerHTML.replace(/\u2028|\u2029/g, "");
+    if (
+      !/<(?:span|b|i|u|font)\b/i.test(html) &&
+      !html.includes("**") &&
+      !html.includes("⟨if")
+    ) {
+      return (clone.textContent || "").replace(/\s+/g, " ").trim();
+    }
+    return html;
+  }
+
+  function titleHasSelection(titleEl) {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount || !titleEl) return false;
+    const anchor = sel.anchorNode;
+    const focus = sel.focusNode;
+    return !!(
+      anchor &&
+      focus &&
+      titleEl.contains(anchor) &&
+      titleEl.contains(focus)
+    );
+  }
+
+  function applyTitleColor(block, titleEl, hex) {
+    if (!titleEl) return;
+    titleEl.focus();
+    if (titleHasSelection(titleEl)) {
+      document.execCommand("styleWithCSS", false, true);
+      document.execCommand("foreColor", false, hex || "#ececec");
+      block.title = serializeTitleNodes(titleEl);
+      return;
+    }
+    applyBlockColor(block, titleEl, hex);
+    block.title = serializeTitleNodes(titleEl);
   }
 
   function stripInlineTextColors(el) {
@@ -1586,7 +2361,8 @@
   function serializeEditable(el) {
     if (!el) return "";
     const cloneEl = el.cloneNode(true);
-    cloneEl.querySelectorAll(".button-add").forEach((node) => node.remove());
+    // Keep .stat-add — freezeWidgets turns them into .qb-stat-add placeholders.
+    cloneEl.querySelectorAll(".button-add:not(.stat-add)").forEach((node) => node.remove());
     freezeWidgets(cloneEl);
     // If chips first so nested spans aren't mistaken for buttons.
     cloneEl.querySelectorAll(".quest-if").forEach((chip) => {
@@ -1606,7 +2382,8 @@
     const hasWidget =
       html.includes("qb-days") ||
       html.includes("qb-period") ||
-      html.includes("qb-stat-ctl");
+      html.includes("qb-stat-ctl") ||
+      html.includes("qb-time-ctl");
     if (
       !hasWidget &&
       !/<(?:p|span|b|i|u|br|a)\b/i.test(html) &&
@@ -1635,6 +2412,7 @@
     applySelectionClasses();
     suppress = false;
     requestMediaSoon();
+    scheduleNestLayout();
   }
 
   function renderBlock(block, depth) {
@@ -1723,8 +2501,15 @@
     } else if (block.type === "columns") {
       body.appendChild(renderColumns(block, depth));
       wrap.classList.add("has-nested");
+    } else if (block.type === "banner") {
+      body.appendChild(renderBanner(block, depth));
+      wrap.classList.add("has-nested", "qb-banner-block");
     } else if (block.type === "image" || block.type === "video" || block.type === "launch") {
       body.appendChild(renderMedia(block));
+    } else if (block.type === "mirror") {
+      wrap.classList.add("qb-mirror-block");
+      body.appendChild(renderMirror(block, depth));
+      if (block.resolved) wrap.classList.add("has-nested");
     } else {
       const el = document.createElement("div");
       el.className = "text";
@@ -1770,6 +2555,41 @@
     if (isLockedStructureBlock(block)) {
       wrap.classList.add("qb-locked-block");
       wrap.title = wrap.title || "Цей блок не можна видалити";
+    } else {
+      if (block.type === "mirror") {
+        const go = document.createElement("button");
+        go.type = "button";
+        go.className = "block-open-owner";
+        go.title = "Відкрити в картці owner";
+        go.setAttribute("aria-label", "Відкрити в картці owner");
+        go.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+        });
+        go.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (bridge && typeof bridge.openMirrorOwner === "function") {
+            bridge.openMirrorOwner(block.refDoc || "", block.refBlockId || "");
+          }
+        });
+        wrap.appendChild(go);
+      }
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "block-delete";
+      del.title = "Видалити блок";
+      del.setAttribute("aria-label", "Видалити блок");
+      del.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+      del.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        deleteBlocks([block.id]);
+      });
+      wrap.appendChild(del);
     }
     handle.addEventListener("dragstart", (ev) => {
       onDragStart(ev, block);
@@ -1828,9 +2648,6 @@
     }
     wireTextEdit(title, block, "title");
     head.appendChild(title);
-    const colorBtn = makeLineColorButton(block, title, "color");
-    colorBtn.title = "Колір назви";
-    head.appendChild(colorBtn);
     box.appendChild(head);
 
     if (block.open) {
@@ -1851,6 +2668,7 @@
       col.dataset.path = `block:${block.id}`;
       col.dataset.depth = String(depth + 1);
       col.dataset.parentId = block.id;
+      paintNestRail(col, depth + 1);
       (block.children || []).forEach((child) => col.appendChild(renderBlock(child, depth + 1)));
       box.appendChild(col);
     }
@@ -1939,7 +2757,7 @@
     if ((item.children || []).length) {
       const nested = document.createElement("div");
       nested.className = "list";
-      nested.style.marginLeft = "20px";
+      nested.style.marginLeft = "12px";
       item.children.forEach((child, i) => nested.appendChild(renderListItem(block, child, i, depth)));
       row.appendChild(nested);
     }
@@ -1950,6 +2768,7 @@
       col.dataset.path = `list:${block.id}:${index}`;
       col.dataset.depth = String(depth + 1);
       col.dataset.parentId = block.id;
+      paintNestRail(col, depth + 1);
       item.blocks.forEach((child) => col.appendChild(renderBlock(child, depth + 1)));
       row.appendChild(col);
     }
@@ -1959,16 +2778,50 @@
   function renderColumns(block, depth) {
     const grid = document.createElement("div");
     grid.className = "columns";
-    (block.children || []).forEach((colBlock) => {
+    let cols = (block.children || []).filter((c) => c && c.type === "column");
+    while (cols.length < 2) {
+      const neu = emptyBlock("column");
+      neu.children = [emptyBlock("text")];
+      cols.push(neu);
+    }
+    if (cols.length > 2) cols = cols.slice(0, 2);
+    block.children = cols;
+    cols.forEach((colBlock) => {
+      if (!Array.isArray(colBlock.children)) colBlock.children = [];
+      if (!colBlock.children.length) colBlock.children.push(emptyBlock("text"));
       const col = document.createElement("div");
       col.className = "column";
       col.dataset.path = `block:${colBlock.id}`;
       col.dataset.depth = String(depth + 1);
       col.dataset.parentId = colBlock.id;
-      (colBlock.children || []).forEach((child) => col.appendChild(renderBlock(child, depth + 1)));
+      colBlock.children.forEach((child) => col.appendChild(renderBlock(child, depth + 1)));
       grid.appendChild(col);
     });
     return grid;
+  }
+
+  function renderBanner(block, depth) {
+    const shell = document.createElement("div");
+    shell.className = "qb-banner";
+    if (!Array.isArray(block.children)) block.children = [];
+    while (block.children.length < 2) {
+      block.children.push(emptyBlock("text"));
+    }
+    // Keep exactly two slots: text + button (extras still render after).
+    const col = document.createElement("div");
+    col.className = "column nested qb-banner-slots";
+    col.dataset.path = `block:${block.id}`;
+    col.dataset.depth = String(depth + 1);
+    col.dataset.parentId = block.id;
+    paintNestRail(col, depth + 1);
+    block.children.forEach((child, i) => {
+      const view = renderBlock(child, depth + 1);
+      if (i === 0) view.classList.add("qb-banner-text");
+      if (i === 1) view.classList.add("qb-banner-btn");
+      col.appendChild(view);
+    });
+    shell.appendChild(col);
+    return shell;
   }
 
   function toggleDropdown(block, box, arrow, depth) {
@@ -1982,6 +2835,7 @@
       const note = box.querySelector(":scope > .note");
       if (note) note.remove();
       emitChange();
+      scheduleNestLayout();
       return;
     }
     if (wrap) wrap.classList.add("has-nested");
@@ -2003,6 +2857,7 @@
       col.dataset.path = `block:${block.id}`;
       col.dataset.depth = String(depth + 1);
       col.dataset.parentId = block.id;
+      paintNestRail(col, depth + 1);
       (block.children || []).forEach((child) => col.appendChild(renderBlock(child, depth + 1)));
       box.appendChild(col);
       // Restore cached media without a network round-trip.
@@ -2012,12 +2867,52 @@
       requestMedia();
     }
     emitChange();
+    scheduleNestLayout();
+  }
+
+  const DEFAULT_MEDIA_HEIGHT = 300;
+  const MEDIA_WIDTH_MIN = 100;
+  const MEDIA_WIDTH_MAX = 1100;
+
+  function clampMediaWidth(w) {
+    return Math.max(MEDIA_WIDTH_MIN, Math.min(MEDIA_WIDTH_MAX, Math.round(Number(w) || 0)));
+  }
+
+  /** Width so the media is ~targetH px tall (keeps aspect). */
+  function widthFromMediaHeight(natW, natH, targetH = DEFAULT_MEDIA_HEIGHT) {
+    const nw = Number(natW) || 0;
+    const nh = Number(natH) || 0;
+    if (nw <= 0 || nh <= 0) return 0;
+    return clampMediaWidth((nw / nh) * targetH);
+  }
+
+  function applyInitialMediaSize(block, frame, natW, natH) {
+    if (!block) return 0;
+    if (block.media_width > 0) {
+      const w = clampMediaWidth(block.media_width);
+      if (frame) {
+        frame.style.width = `${w}px`;
+        frame.classList.remove("is-auto-height");
+      }
+      return w;
+    }
+    const w = widthFromMediaHeight(natW, natH);
+    if (!w) {
+      if (frame) frame.classList.add("is-auto-height");
+      return 0;
+    }
+    block.media_width = w;
+    if (frame) {
+      frame.style.width = `${w}px`;
+      frame.classList.remove("is-auto-height");
+    }
+    return w;
   }
 
   function renderMedia(block) {
     const box = document.createElement("div");
     box.className = "media";
-    const width = Math.max(100, Math.min(1100, block.media_width || 420));
+    const width = block.media_width > 0 ? clampMediaWidth(block.media_width) : 0;
     if (block.type === "launch" && !block.path) {
       const label = document.createElement("div");
       label.className = "launch-label";
@@ -2028,7 +2923,7 @@
     if (!block.path) {
       const well = document.createElement("div");
       well.className = "media-well";
-      well.style.width = `${width}px`;
+      well.style.width = `${width || 420}px`;
       const hint = (block.caption || "").trim();
       well.textContent =
         hint ||
@@ -2047,11 +2942,11 @@
       }
       const frame = document.createElement("div");
       frame.className = "media-frame";
-      frame.style.width = `${width}px`;
+      if (width) frame.style.width = `${width}px`;
+      else frame.classList.add("is-auto-height");
       frame.dataset.mediaId = block.id;
       const grip = document.createElement("div");
       grip.className = "media-resize";
-      grip.title = "Змінити розмір";
       if (mediaCache[block.id]) {
         frame.dataset.ready = "1";
         frame.appendChild(grip);
@@ -2079,14 +2974,36 @@
   function wireMediaResize(frame, block, grip) {
     let startX = 0;
     let startW = 0;
+    let layoutRaf = 0;
+    const syncPlayingOverlay = () => {
+      const id = frame.dataset.mediaId || "";
+      if (!playingVideoId || id !== playingVideoId) return;
+      if (layoutRaf) return;
+      layoutRaf = requestAnimationFrame(() => {
+        layoutRaf = 0;
+        pushPlayingVideoLayout(playingVideoId);
+      });
+    };
     const onMove = (ev) => {
-      const next = Math.max(100, Math.min(1100, startW + (ev.clientX - startX)));
+      const next = clampMediaWidth(startW + (ev.clientX - startX));
+      frame.classList.remove("is-auto-height");
       frame.style.width = `${next}px`;
-      block.media_width = Math.round(next);
+      block.media_width = next;
+      // Keep the Qt video overlay sized with the HTML frame (otherwise the
+      // black well grows and the video stays stuck in the top-left corner).
+      syncPlayingOverlay();
     };
     const onUp = () => {
       document.removeEventListener("mousemove", onMove);
       document.removeEventListener("mouseup", onUp);
+      if (layoutRaf) {
+        cancelAnimationFrame(layoutRaf);
+        layoutRaf = 0;
+      }
+      const id = frame.dataset.mediaId || "";
+      if (playingVideoId && id === playingVideoId) {
+        pushPlayingVideoLayout(playingVideoId);
+      }
       emitChange();
     };
     grip.addEventListener("mousedown", (ev) => {
@@ -2305,17 +3222,6 @@
       }
       if (guardProtectedEditable(el, ev)) return;
       if ((ev.key === "Backspace" || ev.key === "Delete") && !ev.altKey && !ev.metaKey && !ev.ctrlKey) {
-        if (ev.key === "Backspace") {
-          const unit = statUnitBeforeCaret(el);
-          if (unit) {
-            ev.preventDefault();
-            removeStatUnit(unit);
-            if (field === "markdown") block.markdown = serializeEditable(el);
-            else if (field === "title") block.title = serializeTitleNodes(el);
-            changed();
-            return;
-          }
-        }
         const chip = chipBeforeCaret(el);
         if (chip && ev.key === "Backspace") {
           // Keep the chip — do not unwrap/delete buttons.
@@ -2438,10 +3344,15 @@
   function applyMediaToFrame(id) {
     const cached = mediaCache[id];
     if (!cached) return;
-    if (playingVideoId === id) clearPlayingVideoLayout();
+    // Don't tear down a live HTML5 <video> while it is the active player.
+    if (playingVideoId === id) {
+      const live = mediaFrameById(id);
+      if (live && live.querySelector("video[src]")) return;
+    }
     const safe = String(id).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     const frame = document.querySelector(`.media-frame[data-media-id="${safe}"]`);
     if (!frame) return;
+    frame.classList.remove("media-playing");
     const playing = frame.querySelector("video[src]");
     // Keep playback mounted; still attach a late poster when the thumb arrives.
     if (playing && !cached.missing) {
@@ -2451,6 +3362,9 @@
       frame.dataset.ready = "1";
       return;
     }
+    const hit = findBlock(doc.blocks, id);
+    const block = hit?.block;
+
     // Already showing this poster — avoid flicker on re-apply.
     const existingPoster = frame.querySelector("img.media-poster");
     if (
@@ -2461,9 +3375,20 @@
       && !!frame.querySelector(".media-play") === !!cached.playUrl
     ) {
       frame.dataset.ready = "1";
+      if (block && existingPoster.naturalWidth) {
+        applyInitialMediaSize(
+          block,
+          frame,
+          existingPoster.naturalWidth,
+          existingPoster.naturalHeight
+        );
+      }
       return;
     }
-    const width = frame.style.width || "420px";
+    let width =
+      block && block.media_width > 0
+        ? clampMediaWidth(block.media_width)
+        : clampMediaWidth(parseInt(frame.style.width, 10) || 0);
     const grip = frame.querySelector(".media-resize");
     frame.innerHTML = "";
     if (cached.missing && !cached.url && !cached.playUrl) {
@@ -2478,8 +3403,25 @@
       img.src = cached.url;
       img.alt = "";
       img.draggable = false;
+      const onSized = () => {
+        if (block) {
+          width = applyInitialMediaSize(
+            block,
+            frame,
+            img.naturalWidth,
+            img.naturalHeight
+          ) || width;
+        }
+        scheduleNestLayout();
+      };
+      img.addEventListener("load", onSized);
       frame.appendChild(img);
+      if (img.complete && img.naturalWidth) onSized();
     } else if (cached.playUrl) {
+      // No poster yet — assume 16:9 at default height.
+      if (block && !block.media_width) {
+        width = applyInitialMediaSize(block, frame, 16, 9);
+      }
       const well = document.createElement("div");
       well.className = "media-well media-well-wait";
       well.style.width = "100%";
@@ -2491,28 +3433,34 @@
       const play = document.createElement("button");
       play.type = "button";
       play.className = "media-play";
-      play.title = "Грати";
       play.textContent = "▶";
       play.addEventListener("click", (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        startVideoPlayback(frame, id, width);
+        const w =
+          (block && block.media_width) ||
+          clampMediaWidth(parseInt(frame.style.width, 10) || 0) ||
+          width ||
+          widthFromMediaHeight(16, 9);
+        startVideoPlayback(frame, id, `${w}px`);
       });
       frame.appendChild(play);
     }
     if (grip) frame.appendChild(grip);
-    else {
-      const hit = findBlock(doc.blocks, id);
-      if (hit) {
-        const g = document.createElement("div");
-        g.className = "media-resize";
-        g.title = "Змінити розмір";
-        frame.appendChild(g);
-        wireMediaResize(frame, hit.block, g);
-      }
+    else if (block) {
+      const g = document.createElement("div");
+      g.className = "media-resize";
+      frame.appendChild(g);
+      wireMediaResize(frame, block, g);
     }
-    frame.style.width = width;
+    if (width) {
+      frame.style.width = `${width}px`;
+      frame.classList.remove("is-auto-height");
+    } else {
+      frame.classList.add("is-auto-height");
+    }
     frame.dataset.ready = "1";
+    scheduleNestLayout();
   }
 
   function captureVideoPoster(video, id) {
@@ -2536,6 +3484,7 @@
 
   let playingVideoId = "";
   let playingLayoutBound = false;
+  let playingLayoutTimer = 0;
 
   function mediaFrameById(id) {
     const safe = String(id).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
@@ -2547,57 +3496,124 @@
     const frame = mediaFrameById(id);
     if (!frame) return;
     const rect = frame.getBoundingClientRect();
-    bridge.layoutVideo(id, rect.left, rect.top, rect.width, rect.height || 1);
+    // Off-screen / scrolled away — still update so the overlay tracks or shrinks out.
+    bridge.layoutVideo(id, rect.left, rect.top, rect.width, Math.max(1, rect.height));
+  }
+
+  function stopPlayingLayoutTimer() {
+    if (playingLayoutTimer) {
+      clearInterval(playingLayoutTimer);
+      playingLayoutTimer = 0;
+    }
   }
 
   function bindPlayingVideoLayout(id) {
     playingVideoId = id || "";
-    if (playingLayoutBound) return;
-    playingLayoutBound = true;
+    const frame = mediaFrameById(id);
+    if (frame) {
+      frame.classList.add("media-playing");
+      // Dark well keeps layout height without showing the poster under Qt video.
+      const grip = frame.querySelector(".media-resize");
+      const width = frame.style.width || "420px";
+      frame.innerHTML = "";
+      const well = document.createElement("div");
+      well.className = "media-well media-playing-well";
+      well.style.width = "100%";
+      well.style.aspectRatio = "16 / 9";
+      frame.appendChild(well);
+      if (grip) frame.appendChild(grip);
+      else {
+        const hit = findBlock(doc.blocks, id);
+        if (hit) {
+          const g = document.createElement("div");
+          g.className = "media-resize";
+          frame.appendChild(g);
+          wireMediaResize(frame, hit.block, g);
+        }
+      }
+      frame.style.width = width;
+    }
     const sync = () => {
       if (!playingVideoId) return;
       pushPlayingVideoLayout(playingVideoId);
     };
-    window.addEventListener("scroll", sync, true);
-    window.addEventListener("resize", sync);
+    if (!playingLayoutBound) {
+      playingLayoutBound = true;
+      window.addEventListener("scroll", sync, true);
+      window.addEventListener("resize", sync);
+      document.addEventListener("wheel", sync, { capture: true, passive: true });
+    }
+    stopPlayingLayoutTimer();
+    // Poll gently: canvas drag skips scroll events; 33ms + raise_() froze Windows.
+    playingLayoutTimer = setInterval(sync, 120);
+    sync();
   }
 
   function clearPlayingVideoLayout() {
+    const was = playingVideoId;
     playingVideoId = "";
+    stopPlayingLayoutTimer();
+    if (was) {
+      const frame = mediaFrameById(was);
+      if (frame) frame.classList.remove("media-playing");
+      applyMediaToFrame(was);
+    }
   }
 
-  window.setPlayingMediaWidth = function setPlayingMediaWidth(id, width) {
+  window.endPlayingMedia = function endPlayingMedia(id) {
+    if (!playingVideoId) {
+      if (id) applyMediaToFrame(id);
+      return;
+    }
+    if (!id || playingVideoId === id) clearPlayingVideoLayout();
+  };
+
+  window.setPlayingMediaWidth = function setPlayingMediaWidth(id, width, syncLayout) {
     const w = Math.max(100, Math.min(1100, Math.round(Number(width) || 0)));
     const frame = mediaFrameById(id);
     const hit = findBlock(doc.blocks, id);
     if (hit) hit.block.media_width = w;
     if (frame) {
       frame.style.width = `${w}px`;
-      // Keep a poster/placeholder under the Qt overlay so layout height tracks width.
-      const well = frame.querySelector(".media-well, .media-poster, video");
-      if (well && well.classList?.contains("media-well")) {
+      const well = frame.querySelector(".media-well, .media-playing-well, .media-poster, video");
+      if (well && well.classList && (well.classList.contains("media-well") || well.classList.contains("media-playing-well"))) {
         well.style.aspectRatio = "16 / 9";
       }
     }
-    pushPlayingVideoLayout(id);
+    if (syncLayout !== false) pushPlayingVideoLayout(id);
   };
 
   function startVideoPlayback(frame, id, width) {
     const cached = mediaCache[id];
     if (!cached?.playUrl) return;
-    // Qt WebEngine builds usually lack H.264 — play via Qt Multimedia overlay.
+    // ffmpeg muted overlay (no HTML5 H.264, no Qt Multimedia).
     if (bridge && typeof bridge.playVideo === "function") {
+      if (playingVideoId && playingVideoId !== id) {
+        const was = playingVideoId;
+        playingVideoId = "";
+        stopPlayingLayoutTimer();
+        applyMediaToFrame(was);
+      }
       const rect = frame.getBoundingClientRect();
       bridge.playVideo(id, rect.left, rect.top, rect.width, rect.height || 1);
       bindPlayingVideoLayout(id);
       return;
     }
+    // Non-Qt host fallback.
+    if (playingVideoId && playingVideoId !== id) {
+      const was = playingVideoId;
+      playingVideoId = "";
+      applyMediaToFrame(was);
+    }
     const grip = frame.querySelector(".media-resize");
     frame.innerHTML = "";
+    frame.classList.add("media-playing");
+    playingVideoId = id;
     const video = document.createElement("video");
     video.controls = true;
+    video.controlsList = "nodownload";
     video.playsInline = true;
-    video.preload = "auto";
+    video.preload = "metadata";
     video.style.width = "100%";
     video.style.display = "block";
     video.style.background = "#111";
@@ -2606,19 +3622,20 @@
     frame.appendChild(video);
     if (grip) frame.appendChild(grip);
     frame.style.width = width || frame.style.width;
-    const snap = () => captureVideoPoster(video, id);
     video.addEventListener("error", () => {
+      playingVideoId = "";
+      frame.classList.remove("media-playing");
       const well = document.createElement("div");
       well.className = "media-well";
       well.style.width = "100%";
-      well.textContent = "Не вдалося відтворити відео в браузері";
+      well.textContent = "Не вдалося відтворити відео";
       frame.innerHTML = "";
       frame.appendChild(well);
       if (grip) frame.appendChild(grip);
     });
-    video.addEventListener("loadeddata", snap, { once: true });
     video.addEventListener("ended", () => {
-      snap();
+      playingVideoId = "";
+      frame.classList.remove("media-playing");
       applyMediaToFrame(id);
     });
     video.play().catch(() => {});
@@ -2745,8 +3762,12 @@
       made = emptyBlock("columns");
       const left = emptyBlock("text");
       left.markdown = plain;
-      made.children = [emptyBlock("column"), emptyBlock("column")];
-      made.children[0].children = [left];
+      const right = emptyBlock("text");
+      const colL = emptyBlock("column");
+      const colR = emptyBlock("column");
+      colL.children = [left];
+      colR.children = [right];
+      made.children = [colL, colR];
       made.id = block.id;
     } else {
       return;
@@ -2767,6 +3788,26 @@
       return hit && !isLockedStructureBlock(hit.block);
     });
     if (!removable.length) return;
+    if (playingVideoId && removable.includes(playingVideoId)) {
+      if (bridge && typeof bridge.stopVideo === "function") bridge.stopVideo();
+      clearPlayingVideoLayout();
+    }
+    for (const id of removable) {
+      const frame = mediaFrameById(id);
+      if (frame) {
+        const video = frame.querySelector("video");
+        if (video) {
+          try {
+            video.pause();
+            video.removeAttribute("src");
+            video.load();
+          } catch (_err) {
+            /* ignore */
+          }
+        }
+      }
+      delete mediaCache[id];
+    }
     if (bridge) bridge.checkpoint();
     for (const id of removable.slice()) {
       const hit = findBlock(doc.blocks, id);
@@ -2779,16 +3820,46 @@
   }
 
   let blockClipboard = [];
+  let blockClipboardSource = null;
 
   function shareBlockClipboard(blocks) {
     blockClipboard = Array.isArray(blocks) ? blocks : [];
+    blockClipboardSource = null;
     if (!bridge) return;
     try {
-      if (blockClipboard.length) bridge.setBlockClipboard(JSON.stringify(blockClipboard));
-      else bridge.clearBlockClipboard();
+      if (!blockClipboard.length) {
+        bridge.clearBlockClipboard();
+        return;
+      }
+      let source = null;
+      try {
+        if (typeof bridge.getQuestContext === "function") {
+          const raw = bridge.getQuestContext();
+          source = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
+        }
+      } catch (_err) {
+        source = null;
+      }
+      blockClipboardSource = source && typeof source === "object" ? source : null;
+      bridge.setBlockClipboard(
+        JSON.stringify({ blocks: blockClipboard, source: blockClipboardSource || {} })
+      );
     } catch (_err) {
       /* bridge may be unavailable */
     }
+  }
+
+  function unwrapClipboardPayload(data) {
+    if (Array.isArray(data)) {
+      return { blocks: data, source: null };
+    }
+    if (data && typeof data === "object" && Array.isArray(data.blocks)) {
+      return {
+        blocks: data.blocks,
+        source: data.source && typeof data.source === "object" ? data.source : null,
+      };
+    }
+    return { blocks: [], source: null };
   }
 
   function syncBlockClipboardFromHost() {
@@ -2796,10 +3867,183 @@
     try {
       const raw = bridge.getBlockClipboard();
       const data = typeof raw === "string" ? JSON.parse(raw || "[]") : raw;
-      if (Array.isArray(data) && data.length) blockClipboard = data;
+      const unwrapped = unwrapClipboardPayload(data);
+      if (unwrapped.blocks.length) {
+        blockClipboard = unwrapped.blocks;
+        blockClipboardSource = unwrapped.source;
+      }
     } catch (_err) {
       /* ignore */
     }
+  }
+
+  function mirrorLabelOf(block) {
+    if (!block) return "";
+    if (block.type === "heading") return (block.text || "").trim();
+    if (block.type === "dropdown") return (block.title || "").trim();
+    if (block.type === "mirror") return (block.refTitle || block.title || "").trim();
+    if (block.type === "text") {
+      const tmp = document.createElement("div");
+      tmp.innerHTML = prepareHtml(block.markdown || "");
+      return ((tmp.innerText || "").trim()).slice(0, 80);
+    }
+    return block.type || "";
+  }
+
+  function renderMirror(block, depth) {
+    const shell = document.createElement("div");
+    shell.className = "qb-mirror";
+
+    const badge = document.createElement("button");
+    badge.type = "button";
+    badge.className = "qb-mirror-badge";
+    const npc = block.refNpc || "NPC";
+    const title = block.refTitle || mirrorLabelOf(block.resolved) || "вставка";
+    badge.textContent = `↗ ${npc} · ${title} · лише перегляд`;
+    badge.title = "Відкрити в картці owner";
+    badge.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (bridge && typeof bridge.openMirrorOwner === "function") {
+        bridge.openMirrorOwner(block.refDoc || "", block.refBlockId || "");
+      }
+    });
+    shell.appendChild(badge);
+
+    const body = document.createElement("div");
+    body.className = "qb-mirror-body";
+    if (block.resolved && typeof block.resolved === "object") {
+      const nested = document.createElement("div");
+      nested.className = "column nested qb-mirror-nested";
+      nested.dataset.parentId = block.id;
+      // Render a read-only clone of the source tree (no editable handles).
+      const view = renderBlock(block.resolved, (depth || 0) + 1);
+      view.classList.add("qb-mirror-source");
+      view.querySelectorAll("[contenteditable]").forEach((el) => {
+        el.contentEditable = "false";
+        el.tabIndex = -1;
+      });
+      view.querySelectorAll(".handle").forEach((el) => {
+        el.removeAttribute("draggable");
+        el.tabIndex = -1;
+      });
+      view.addEventListener(
+        "mousedown",
+        (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          selectBlock(block.id);
+        },
+        true
+      );
+      view.addEventListener(
+        "dragstart",
+        (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+        },
+        true
+      );
+      nested.appendChild(view);
+      body.appendChild(nested);
+    } else {
+      const missing = document.createElement("div");
+      missing.className = "qb-mirror-missing";
+      missing.textContent = block.refTitle
+        ? `Джерело не знайдено: ${block.refTitle}`
+        : "Джерело дзеркала не знайдено";
+      body.appendChild(missing);
+    }
+    shell.appendChild(body);
+
+    // Block editing / DnD inside the mirror shell.
+    shell.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.target.closest(".qb-mirror-badge")) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+      },
+      true
+    );
+    shell.addEventListener(
+      "beforeinput",
+      (ev) => {
+        ev.preventDefault();
+      },
+      true
+    );
+    return shell;
+  }
+
+  function pasteAsMirrorBlocks() {
+    if (!blockClipboard.length) syncBlockClipboardFromHost();
+    if (!blockClipboard.length) return;
+    if (bridge) bridge.checkpoint();
+    let source = blockClipboardSource;
+    if (!source && bridge && typeof bridge.getQuestContext === "function") {
+      try {
+        const raw = bridge.getQuestContext();
+        source = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
+      } catch (_err) {
+        source = {};
+      }
+    }
+    source = source || {};
+    const mirrors = blockClipboard.map((b) => {
+      const id = uid();
+      return {
+        type: "mirror",
+        id,
+        level: 2,
+        text: "",
+        markdown: "",
+        ordered: false,
+        items: [],
+        title: mirrorLabelOf(b),
+        open: true,
+        path: "",
+        caption: "",
+        color: "",
+        media_width: 0,
+        soft_enter: false,
+        bare: false,
+        focus_title: false,
+        foldable: true,
+        children: [],
+        refNpc: source.npc || "",
+        refDoc: source.relDoc || "",
+        refBlockId: b.id || "",
+        refTitle: mirrorLabelOf(b),
+        resolved: null,
+      };
+    });
+    const targetId =
+      (selectedIds.length ? selectedIds[selectedIds.length - 1] : null) ||
+      blockIdAtCaret() ||
+      null;
+    const target = targetId ? findBlock(doc.blocks, targetId) : null;
+    if (target) target.list.splice(target.index + 1, 0, ...mirrors);
+    else doc.blocks.push(...mirrors);
+    selectedIds = mirrors.map((b) => b.id);
+    // Ask host to fill resolved snapshots, then re-render.
+    const finish = () => {
+      changed(true);
+      emitSelection();
+    };
+    if (bridge && typeof bridge.resolveMirrorsPayload === "function") {
+      try {
+        const enriched = bridge.resolveMirrorsPayload(JSON.stringify(doc));
+        const parsed = typeof enriched === "string" ? JSON.parse(enriched || "{}") : enriched;
+        if (parsed && Array.isArray(parsed.blocks)) {
+          doc.blocks = parsed.blocks;
+          if (parsed.title != null) doc.title = parsed.title;
+        }
+      } catch (_err) {
+        /* keep stubs */
+      }
+    }
+    finish();
   }
 
   function copyBlocks(ids) {
@@ -2960,6 +4204,14 @@
       });
     }
     addItem("Copy", () => copyBlocks([block.id]));
+    if (block.type === "mirror") {
+      addItem("Відкрити в owner", () => {
+        if (bridge && typeof bridge.openMirrorOwner === "function") {
+          bridge.openMirrorOwner(block.refDoc || "", block.refBlockId || "");
+        }
+      });
+    }
+    addItem("Вставити як посилання", () => pasteAsMirrorBlocks());
     if (!isLockedStructureBlock(block)) {
       addItem("Delete", () => deleteBlocks([block.id]));
     }
@@ -2982,31 +4234,6 @@
       }
     };
     setTimeout(() => document.addEventListener("mousedown", close, true), 0);
-  }
-
-  function makeLineColorButton(block, targetEl, field) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "color-btn";
-    btn.textContent = "A";
-    btn.title = "Колір тексту";
-    if (block[field]) btn.style.color = block[field];
-    btn.addEventListener("mousedown", (ev) => ev.preventDefault());
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      openColorMenu(btn, (hex) => {
-        if (field === "color") applyBlockColor(block, targetEl, hex);
-        else {
-          block[field] = hex;
-          if (hex) targetEl.style.color = hex;
-          else targetEl.style.color = "";
-        }
-        btn.style.color = hex || "";
-        if (bridge) bridge.checkpoint();
-        changed();
-      });
-    });
-    return btn;
   }
 
   function openColorMenu(anchor, onPick) {
@@ -3102,10 +4329,16 @@
     resetFg.addEventListener("mousedown", (ev) => ev.preventDefault());
     resetFg.addEventListener("click", () => {
       const ctx = editableBlockContext();
-      if (ctx && (ctx.edit.classList.contains("dd-title") || ctx.edit.classList.contains("heading"))) {
+      if (ctx && ctx.edit.classList.contains("dd-title")) {
+        applyTitleColor(ctx.block, ctx.edit, "");
+        if (bridge) bridge.checkpoint();
+        changed();
+        bar.classList.remove("visible");
+        return;
+      }
+      if (ctx && ctx.edit.classList.contains("heading")) {
         applyBlockColor(ctx.block, ctx.edit, "");
-        if (ctx.edit.classList.contains("dd-title")) ctx.block.title = serializeTitleNodes(ctx.edit);
-        else ctx.block.text = ctx.edit.textContent || "";
+        ctx.block.text = ctx.edit.textContent || "";
         if (bridge) bridge.checkpoint();
         changed();
         bar.classList.remove("visible");
@@ -3126,12 +4359,17 @@
       sw.addEventListener("mousedown", (ev) => ev.preventDefault());
       sw.addEventListener("click", () => {
         const ctx = editableBlockContext();
-        // Dropdown / heading titles keep color on block.color — otherwise a
-        // later re-render restores the preset orange and the format-bar tint vanishes.
-        if (ctx && (ctx.edit.classList.contains("dd-title") || ctx.edit.classList.contains("heading"))) {
+        // Dropdown titles: color only the selection; whole title if nothing selected.
+        if (ctx && ctx.edit.classList.contains("dd-title")) {
+          applyTitleColor(ctx.block, ctx.edit, FG[key]);
+          if (bridge) bridge.checkpoint();
+          changed();
+          bar.classList.remove("visible");
+          return;
+        }
+        if (ctx && ctx.edit.classList.contains("heading")) {
           applyBlockColor(ctx.block, ctx.edit, FG[key]);
-          if (ctx.edit.classList.contains("dd-title")) ctx.block.title = serializeTitleNodes(ctx.edit);
-          else ctx.block.text = ctx.edit.textContent || "";
+          ctx.block.text = ctx.edit.textContent || "";
           if (bridge) bridge.checkpoint();
           changed();
           bar.classList.remove("visible");
@@ -3258,7 +4496,20 @@
   document.addEventListener("selectionchange", () => {
     requestAnimationFrame(placeFormatBar);
   });
-  document.addEventListener("scroll", () => placeFormatBar(), true);
+  document.addEventListener(
+    "scroll",
+    () => {
+      placeFormatBar();
+      scheduleNoteScroll();
+    },
+    true
+  );
+  window.addEventListener("scroll", scheduleNoteScroll, { passive: true });
+  const canvasScroll = document.getElementById("canvas-scroll");
+  if (canvasScroll) {
+    canvasScroll.addEventListener("scroll", scheduleNoteScroll, { passive: true });
+    canvasScroll.addEventListener("scroll", () => placeFormatBar(), { passive: true });
+  }
 
   function onDragStart(ev, block) {
     const group = selectedIds.includes(block.id) && selectedIds.length > 1
@@ -3320,6 +4571,9 @@
     if (hit.block.type === "dropdown") {
       return { list: hit.block.children || (hit.block.children = []), parent: hit.block, openDropdown: hit.block };
     }
+    if (hit.block.type === "banner") {
+      return { list: hit.block.children || (hit.block.children = []), parent: hit.block, openDropdown: null };
+    }
     if (hit.block.type === "column") {
       return { list: hit.block.children || (hit.block.children = []), parent: hit.block, openDropdown: null };
     }
@@ -3362,12 +4616,13 @@
       lineY = blocks[index].getBoundingClientRect().top - 2;
     }
     const gutter = column.getBoundingClientRect().left;
+    const origin = gutter - depth * NEST_GUTTER;
     for (let i = 0; i <= depth; i++) {
       const color = LEVEL_COLORS[Math.min(i, LEVEL_COLORS.length - 1)];
       const rail = document.createElement("div");
       rail.className = "rail";
       rail.style.background = color;
-      rail.style.left = `${gutter - 36 + i * (RAIL_W + RAIL_GAP)}px`;
+      rail.style.left = `${origin + i * NEST_GUTTER}px`;
       rail.style.top = `${column.getBoundingClientRect().top}px`;
       rail.style.height = `${Math.max(0, lineY - column.getBoundingClientRect().top)}px`;
       rails.appendChild(rail);
@@ -3376,9 +4631,12 @@
     line.className = "rail-line";
     const color = LEVEL_COLORS[Math.min(depth, LEVEL_COLORS.length - 1)];
     line.style.background = color;
-    line.style.left = `${gutter - 36}px`;
+    line.style.left = `${origin}px`;
     line.style.top = `${lineY}px`;
-    line.style.width = `${Math.min(520, column.getBoundingClientRect().width + 36)}px`;
+    line.style.width = `${Math.min(
+      640,
+      column.getBoundingClientRect().width + depth * NEST_GUTTER
+    )}px`;
     rails.appendChild(line);
   }
 
@@ -3527,7 +4785,8 @@
       if (textSelectionInEditable()) return;
       const handleFocused = document.activeElement?.classList?.contains("handle");
       if (editingField(ev.target) && !handleFocused) return;
-      pasteCopiedBlocks();
+      if (ev.shiftKey) pasteAsMirrorBlocks();
+      else pasteCopiedBlocks();
       ev.preventDefault();
       return;
     }
@@ -3546,6 +4805,7 @@
       suppress = true;
       doc = typeof json === "string" ? JSON.parse(json) : json;
       if (!doc.blocks) doc.blocks = [];
+      if (doc.scroll_y == null) doc.scroll_y = 0;
       mediaBase = base || "";
       selectedIds = [];
       anchorId = null;
@@ -3553,18 +4813,42 @@
       render();
       suppress = false;
       if (bridge) bridge.statsChanged(countBlocks(doc.blocks), countMedia(doc.blocks));
+      restoreScroll();
     },
     getDocument() {
       flushEditingChips();
       doc.title = titleEl().value;
+      doc.scroll_y = currentScrollY();
       return JSON.stringify(doc);
     },
     setBlockClipboard(raw) {
       try {
         const data = typeof raw === "string" ? JSON.parse(raw || "[]") : raw;
-        blockClipboard = Array.isArray(data) ? data : [];
+        const unwrapped = unwrapClipboardPayload(data);
+        blockClipboard = unwrapped.blocks;
+        blockClipboardSource = unwrapped.source;
       } catch (_err) {
         blockClipboard = [];
+        blockClipboardSource = null;
+      }
+    },
+    pasteAsMirrors() {
+      pasteAsMirrorBlocks();
+    },
+    refreshMirrors() {
+      if (!bridge || typeof bridge.resolveMirrorsPayload !== "function") return;
+      try {
+        const enriched = bridge.resolveMirrorsPayload(JSON.stringify(doc));
+        const parsed = typeof enriched === "string" ? JSON.parse(enriched || "{}") : enriched;
+        if (parsed && Array.isArray(parsed.blocks)) {
+          suppress = true;
+          doc.blocks = parsed.blocks;
+          render();
+          suppress = false;
+          if (bridge) bridge.statsChanged(countBlocks(doc.blocks), countMedia(doc.blocks));
+        }
+      } catch (_err) {
+        /* ignore */
       }
     },
     insertBlock(blockJson, pathJson, index) {
@@ -3574,7 +4858,7 @@
       if (path.path && path.path.startsWith("block:") && path.parentId) {
         const hit = findBlock(doc.blocks, path.parentId);
         if (hit) {
-          if (hit.block.type === "dropdown") {
+          if (hit.block.type === "dropdown" || hit.block.type === "banner") {
             hit.block.open = true;
             hit.block.children = hit.block.children || [];
             list = hit.block.children;
@@ -3648,6 +4932,20 @@
     bridge = host;
     bridge.ready();
     requestMediaSoon();
+    scheduleNestLayout();
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    const nestResizeObs = new ResizeObserver(() => scheduleNestLayout());
+    const watchNestRoot = () => {
+      const root = rootEl();
+      if (root) nestResizeObs.observe(root);
+    };
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", watchNestRoot);
+    } else {
+      watchNestRoot();
+    }
   }
 
   if (typeof qt !== "undefined" && qt.webChannelTransport) {

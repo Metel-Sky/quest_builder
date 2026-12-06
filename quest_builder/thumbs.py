@@ -24,6 +24,27 @@ def cache_dir() -> Path:
     return root
 
 
+def prune_cache(*, max_age_sec: int = 7 * 24 * 3600) -> int:
+    """Delete thumb PNGs older than max_age_sec. Returns how many were removed."""
+    import time
+
+    root = cache_dir()
+    now = time.time()
+    removed = 0
+    try:
+        entries = list(root.glob("*.png"))
+    except OSError:
+        return 0
+    for path in entries:
+        try:
+            if now - path.stat().st_mtime > max_age_sec:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def resolve_media_path(path: str, base: str = "") -> str:
     """Absolute file if it exists, otherwise the copy next to the open quest."""
     if not path:

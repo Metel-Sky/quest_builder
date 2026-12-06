@@ -9,10 +9,10 @@ from pathlib import Path
 def _candidates() -> list[tuple[Path, Path]]:
     desktop = Path.home() / "Desktop"
     roots = [
+        Path(r"C:\projects\quest_builder\dist\portable\QuestBuilder"),
+        Path(r"C:\projects\quest_builder\build\windows\QuestBuilder"),
         desktop / "quest_builder" / "dist" / "portable" / "QuestBuilder",
         desktop / "quest_builder" / "build" / "windows" / "QuestBuilder",
-        Path(r"C:\Users\djkif\Desktop\quest_builder\dist\portable\QuestBuilder"),
-        Path(r"C:\Users\djkif\Desktop\quest_builder\build\windows\QuestBuilder"),
     ]
     out: list[tuple[Path, Path]] = []
     for root in roots:

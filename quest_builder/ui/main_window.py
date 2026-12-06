@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import string
+import sys
 
-from PySide6.QtCore import QEventLoop, QSettings, QThread, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEventLoop, QProcess, QSettings, QThread, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,21 +21,34 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressDialog,
     QPushButton,
+    QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from quest_builder.export_quest import (
+    PAGE_DIR,
     assemble,
     bundle_project_media,
     merge_tree,
+    quest_media_base,
     safe_folder_name,
 )
 from quest_builder.models import Document, make_block
+from quest_builder.project import (
+    read_project_marker,
+    rel_doc_for,
+    scan_project,
+    strip_resolved,
+    write_project_marker,
+)
 from quest_builder.thumbs import resolve_media_path
+from quest_builder.ui.app_header import AppHeader
 from quest_builder.ui.file_browser import FileBrowser
 from quest_builder.ui.palette import Palette
+from quest_builder.ui.project_tree import ProjectTree
 from quest_builder.ui.quest_workspace import QuestSession, QuestWorkspace
 from quest_builder.ui.thumb_hub import ThumbHub
 
@@ -87,27 +102,36 @@ def _copy_quest_folder(source: Path, destination: Path, progress=None) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     if progress is not None:
         progress(f"Копіюю в {destination.parent.name}…")
-    if destination.exists():
-        for name in ("quest.md", "quest.html", "quest.json", "quest.game.json"):
-            target = destination / name
-            if target.exists():
-                try:
-                    target.unlink()
-                except OSError:
-                    pass
-    else:
-        destination.mkdir(parents=True, exist_ok=True)
-    for name in ("quest.md", "quest.html", "quest.json", "quest.game.json"):
-        src = source / name
+    destination.mkdir(parents=True, exist_ok=True)
+    dest_page = destination / PAGE_DIR
+    dest_page.mkdir(parents=True, exist_ok=True)
+    src_page = source / PAGE_DIR
+    md = source / "quest.md"
+    if md.is_file():
+        try:
+            shutil.copy2(md, destination / "quest.md")
+        except OSError:
+            pass
+    for name in ("quest.html", "quest.json", "quest.game.json"):
+        src = src_page / name
+        if not src.is_file():
+            # Older assemblies kept these at the quest root.
+            src = source / name
         if src.is_file():
             try:
-                shutil.copy2(src, destination / name)
+                shutil.copy2(src, dest_page / name)
             except OSError:
                 pass
-    # Never wipe destination media — only add/update files from this assemble.
+        legacy = destination / name
+        if legacy.is_file():
+            try:
+                legacy.unlink()
+            except OSError:
+                pass
+    # Never wipe destination media — only add files that are not there yet.
     src_media = source / "media"
     if src_media.is_dir():
-        merge_tree(src_media, destination / "media")
+        merge_tree(src_media, destination / "media", skip_existing=True)
     return destination
 
 
@@ -170,6 +194,7 @@ class MainWindow(QMainWindow):
         self._export_dir = ""
         self._export_drive_dir = ""
         self._last_project_path = ""
+        self.game_project_root = ""
         self._export: _ExportThread | None = None
         self._progress: QProgressDialog | None = None
         self._split_ready = False
@@ -177,21 +202,84 @@ class MainWindow(QMainWindow):
         self._title_focused = False
 
         self.thumbs = ThumbHub()
+        self.header = AppHeader()
         self.palette = Palette()
+        self.project_tree = ProjectTree()
         self.workspace = QuestWorkspace(self)
         self.browser1 = FileBrowser("Каталог 1", self.thumbs)
         self.browser2 = FileBrowser("Каталог 2", self.thumbs)
 
+        self.left_stack = QStackedWidget()
+        self.left_stack.setObjectName("leftStack")
+        self.left_stack.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.left_stack.addWidget(self.project_tree)  # 0 — дерево NPC
+        self.left_stack.addWidget(self.palette)  # 1 — редактор блоків
+
+        mode_row = QWidget()
+        mode_row.setObjectName("leftModeRow")
+        mode_row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        mode_l = QHBoxLayout(mode_row)
+        mode_l.setContentsMargins(0, 0, 0, 0)
+        mode_l.setSpacing(4)
+        self.btn_tree = QPushButton("дерево NPC")
+        self.btn_tree.setObjectName("leftModeBtn")
+        self.btn_tree.setCheckable(True)
+        self.btn_tree.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tree.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.btn_blocks = QPushButton("Редактор блоків")
+        self.btn_blocks.setObjectName("leftModeBtn")
+        self.btn_blocks.setCheckable(True)
+        self.btn_blocks.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_blocks.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.btn_tree.clicked.connect(lambda: self.set_left_mode("tree"))
+        self.btn_blocks.clicked.connect(lambda: self.set_left_mode("blocks"))
+        mode_l.addWidget(self.btn_tree)
+        mode_l.addWidget(self.btn_blocks)
+
+        left_rail = QWidget()
+        left_rail.setObjectName("panelCard")
+        left_rail.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        left_rail.setMinimumWidth(200)
+        left_l = QVBoxLayout(left_rail)
+        # Inset so panelCard radius/border stay visible (same idea as file browsers).
+        left_l.setContentsMargins(8, 8, 7, 8)
+        left_l.setSpacing(6)
+        left_l.addWidget(mode_row)
+        left_l.addWidget(self.left_stack, 1)
+
+        # Assemble sits under the left card; bottom aligns with canvas / browsers.
+        left_column = QWidget()
+        left_column.setObjectName("leftColumn")
+        left_column.setMinimumWidth(200)
+        left_col_l = QVBoxLayout(left_column)
+        left_col_l.setContentsMargins(0, 0, 0, 0)
+        left_col_l.setSpacing(5)
+        left_col_l.addWidget(left_rail, 1)
+        assemble = self.palette.assemble_btn
+        assemble.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        left_col_l.addWidget(assemble, 0)
+
+        # Each file browser is its own rounded card (same chrome as header).
+        for browser in (self.browser1, self.browser2):
+            browser.setObjectName("panelCard")
+            browser.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
         self.right_split = QSplitter(Qt.Orientation.Vertical)
+        self.right_split.setObjectName("rightSplit")
         self.right_split.setChildrenCollapsible(False)
-        self.right_split.setHandleWidth(6)
+        self.right_split.setHandleWidth(5)
         self.right_split.addWidget(self.browser1)
         self.right_split.addWidget(self.browser2)
 
+        # Canvas card chrome lives on questPane; workspace itself stays transparent.
+        self.workspace.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
         self.split = QSplitter(Qt.Orientation.Horizontal)
+        self.split.setObjectName("mainSplit")
         self.split.setChildrenCollapsible(False)
-        self.split.setHandleWidth(6)
-        self.split.addWidget(self.palette)
+        # 5px visual gap between panel cards (handle paints as root background).
+        self.split.setHandleWidth(5)
+        self.split.addWidget(left_column)
         self.split.addWidget(self.workspace)
         self.split.addWidget(self.right_split)
         self.split.setStretchFactor(0, 0)
@@ -201,25 +289,33 @@ class MainWindow(QMainWindow):
         root = QWidget()
         root.setObjectName("root")
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self.split)
+        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setSpacing(5)
+        layout.addWidget(self.header)
+        layout.addWidget(self.split, 1)
         self.setCentralWidget(root)
 
+        self.header.new_requested.connect(self.new_document)
+        self.header.open_requested.connect(self.open_project)
+        self.header.open_folder_requested.connect(self.open_game_project)
+        self.header.save_requested.connect(self.save_project)
+        self.header.assemble_requested.connect(self.assemble_quest)
+        self.header.reload_requested.connect(self.reload_app)
         self.palette.insert_requested.connect(self.add_block)
-        self.palette.new_requested.connect(self.new_document)
-        self.palette.open_requested.connect(self.open_project)
         self.palette.assemble_requested.connect(self.assemble_quest)
         self.palette.delete_drop_requested.connect(self._delete_dropped_blocks)
+        self.project_tree.open_quest.connect(self.open_path)
         self.browser1.message.connect(self.status)
         self.browser2.message.connect(self.status)
-        self.workspace.active_changed.connect(self._refresh_chrome)
+        self.workspace.active_changed.connect(self._on_active_changed)
+        self.set_left_mode("blocks")
 
         QShortcut(QKeySequence.StandardKey.Save, self, self.save_project)
         QShortcut(QKeySequence.StandardKey.Open, self, self.open_project)
         QShortcut(QKeySequence.StandardKey.New, self, self.new_document)
         QShortcut(QKeySequence.StandardKey.Undo, self, self.undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, self.redo)
+        QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.assemble_quest)
         QShortcut(QKeySequence("Ctrl+T"), self, self.new_document)
         QShortcut(QKeySequence("Ctrl+W"), self, self.close_active_tab)
         QShortcut(QKeySequence("Ctrl+\\"), self, self.workspace._toggle_split)
@@ -244,7 +340,7 @@ class MainWindow(QMainWindow):
             self._did_split = True
             width = max(self.split.width(), 1200)
             right = max(360, int(width * 0.34))
-            left = 230
+            left = 250
             self.split.setSizes([left, max(320, width - left - right), right])
             height = max(self.right_split.height(), 500)
             self.right_split.setSizes([height // 2, height // 2])
@@ -342,8 +438,12 @@ class MainWindow(QMainWindow):
         """Open a quest.json (or folder containing it) without a file dialog."""
         target = Path(path)
         if target.is_dir():
-            for name in ("quest.json", f"{target.name}.quest.json"):
-                candidate = target / name
+            candidates = (
+                target / PAGE_DIR / "quest.json",
+                target / "quest.json",
+                target / f"{target.name}.quest.json",
+            )
+            for candidate in candidates:
                 if candidate.is_file():
                     target = candidate
                     break
@@ -357,7 +457,11 @@ class MainWindow(QMainWindow):
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             QMessageBox.critical(self, "Не відкрилося", str(exc))
             return
-        media_base = str(Path(path).resolve().parent)
+        # Prefer last viewport from this machine (survives close without save).
+        remembered = self._read_scroll(path)
+        if remembered is not None:
+            document.scroll_y = remembered
+        media_base = quest_media_base(path)
         if new_tab:
             session = self.workspace.open_in_new_session(path, document, media_base)
         else:
@@ -380,6 +484,123 @@ class MainWindow(QMainWindow):
     def _mark_clean(self, session: QuestSession) -> None:
         self.workspace.mark_clean(session)
         session.editor.refresh_media()
+
+    def set_left_mode(self, mode: str) -> None:
+        """Switch left rail between NPC tree and block palette."""
+        tree = mode == "tree"
+        self.left_stack.setCurrentIndex(0 if tree else 1)
+        self.btn_tree.setChecked(tree)
+        self.btn_blocks.setChecked(not tree)
+        self._settings().setValue("leftMode", "tree" if tree else "blocks")
+
+    def _on_active_changed(self) -> None:
+        self._refresh_chrome()
+        session = self.workspace.active_session()
+        if not session:
+            return
+        if self.game_project_root:
+            session.game_project_root = self.game_project_root
+            try:
+                session.editor.set_game_project_root(self.game_project_root)
+            except Exception:
+                pass
+            try:
+                session.editor._run("window.editorAPI.refreshMirrors && window.editorAPI.refreshMirrors()")
+            except Exception:
+                pass
+        if session.project_path:
+            self.project_tree.highlight_quest(session.project_path)
+            # Point media browsers at this NPC's folder when inside a project.
+            media = Path(session.media_base or "")
+            if media.is_dir():
+                media_dir = media / "media" if (media / "media").is_dir() else media
+                self.browser1.set_directory(str(media_dir), remember=False)
+
+    def open_game_project(self) -> None:
+        start = self.game_project_root or self._last_project_path or default_dir()
+        if Path(start).is_file():
+            start = str(Path(start).parent)
+        chosen = QFileDialog.getExistingDirectory(self, "Відкрити проєкт (папка квестів)", start)
+        if not chosen:
+            return
+        self.set_game_project(chosen)
+
+    def close_game_project(self) -> None:
+        self.set_game_project("")
+
+    def _restore_game_project_tree(self, root: str) -> None:
+        """Restore project tree on startup without forcing a quest open."""
+        if not root or not Path(root).is_dir():
+            return
+        self.game_project_root = str(Path(root).resolve())
+        self.workspace.set_game_project_root(self.game_project_root)
+        self.project_tree.set_project(self.game_project_root)
+
+    def set_game_project(self, root: str) -> None:
+        root = str(Path(root).resolve()) if root else ""
+        if root and not Path(root).is_dir():
+            QMessageBox.warning(self, "Проєкт", f"Немає папки:\n{root}")
+            return
+        self.game_project_root = root
+        self.workspace.set_game_project_root(root)
+        self.project_tree.set_project(root or None)
+        if root:
+            self.set_left_mode("tree")
+            try:
+                write_project_marker(root)
+            except OSError:
+                pass
+            index = scan_project(root)
+            self.status(f"Проєкт: {Path(root).name} · NPC: {len(index.npcs)}")
+            marker = read_project_marker(root)
+            last = str(marker.get("last_quest") or "")
+            if last:
+                candidate = Path(root) / last
+                if candidate.is_file():
+                    self.open_path(str(candidate))
+        else:
+            self.status("Проєкт закрито")
+        self._settings().setValue("gameProjectRoot", root)
+        self._settings().sync()
+
+    def open_mirror_owner(self, ref_doc: str, ref_block_id: str) -> None:
+        root = self.game_project_root
+        if not root:
+            QMessageBox.information(
+                self,
+                "Дзеркало",
+                "Спочатку відкрий проєкт (папку з локаціями / NPC).",
+            )
+            return
+        index = scan_project(root)
+        path = index.find_quest(ref_doc)
+        if path is None:
+            QMessageBox.warning(self, "Дзеркало", f"Не знайдено файл owner:\n{ref_doc}")
+            return
+        self.open_path(str(path))
+        # Best-effort scroll/highlight after load.
+        if ref_block_id:
+            QTimer.singleShot(
+                350,
+                lambda: self._focus_block_in_active(ref_block_id),
+            )
+
+    def _focus_block_in_active(self, block_id: str) -> None:
+        editor = self.workspace.active_editor()
+        if not editor or not block_id:
+            return
+        script = (
+            "(function(id){"
+            "const el=document.querySelector('.block[data-id=\"'+id+'\"]');"
+            "if(!el)return;"
+            "el.scrollIntoView({block:'center',behavior:'smooth'});"
+            "el.classList.add('selected');"
+            "})(" + json.dumps(block_id) + ")"
+        )
+        try:
+            editor._run(script)
+        except Exception:
+            pass
 
     def save_project(self) -> bool:
         session = self.workspace.active_session()
@@ -414,9 +635,19 @@ class MainWindow(QMainWindow):
         def _finish(document: Document) -> None:
             project_dir = Path(path).resolve().parent
             try:
+                # Keep dropdown open/closed state as in the editor (do not collapse on save).
                 bundled = bundle_project_media(document, project_dir, session.media_base)
-                text = json.dumps(document.to_dict(), ensure_ascii=False, indent=2) + "\n"
+                payload = strip_resolved(document.to_dict())
+                text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
                 Path(path).write_text(text, encoding="utf-8")
+                if self.game_project_root:
+                    try:
+                        write_project_marker(
+                            self.game_project_root,
+                            last_quest=rel_doc_for(path, self.game_project_root),
+                        )
+                    except OSError:
+                        pass
             except OSError as exc:
                 QMessageBox.critical(self, "Не збережено", str(exc))
                 loop.quit()
@@ -476,8 +707,10 @@ class MainWindow(QMainWindow):
             box.setText("У вибраних місцях уже є папка квесту:")
             box.setInformativeText(
                 f"{names}\n\n"
-                "Замінити quest.html, quest.md, quest.json і quest.game.json?\n"
-                "Файли в media/ не видаляються — лише додаються нові з квесту."
+                f"Переписати quest.md і файли в {PAGE_DIR}/ "
+                "(quest.html, quest.json, quest.game.json)?\n"
+                "У media/ існуючі файли з такою ж назвою не чіпаються — "
+                "лише додаються відсутні. Зайві файли в папці не чіпаються."
             )
             box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
             box.button(QMessageBox.StandardButton.Yes).setText("Замінити")
@@ -494,6 +727,9 @@ class MainWindow(QMainWindow):
             if (document.title or "").strip() != title:
                 document.title = title
                 session.editor.load_document(document, media_base or session.media_base)
+            from quest_builder.project import materialize_mirrors
+
+            export_doc = materialize_mirrors(document, self.game_project_root or None)
             self.palette.assemble_btn.setEnabled(False)
             dialog = QProgressDialog("Збираю квест…", "", 0, 0, self)
             dialog.setWindowTitle("Зібрати квест")
@@ -502,7 +738,7 @@ class MainWindow(QMainWindow):
             dialog.setMinimumDuration(0)
             dialog.show()
             self._progress = dialog
-            self._export = _ExportThread(document, parents, media_base)
+            self._export = _ExportThread(export_doc, parents, media_base)
             self._export.progress.connect(dialog.setLabelText)
             self._export.succeeded.connect(self._export_ok)
             self._export.failed.connect(self._export_fail)
@@ -628,11 +864,10 @@ class MainWindow(QMainWindow):
             )
         box.setInformativeText(
             f"{places}{warn_text}\n\n"
-            "quest.html — сторінка, як у редакторі. Відео там не програється: кадр і посилання.\n"
+            f"{PAGE_DIR}/quest.html — сторінка з медіа; відео можна запускати в браузері.\n"
+            f"{PAGE_DIR}/quest.json і quest.game.json — дані квесту.\n"
             "quest.md — текст для подальшої роботи.\n"
-            "quest.game.json — плоский експорт для гри (кроки, діалог, кнопки).\n"
-            "media — копії відео та зображень (існуючі файли не видаляються).\n"
-            "media/previews — перші кадри відео."
+            "media — копії відео та зображень (існуючі файли не видаляються)."
         )
         page_btn = box.addButton("Відкрити сторінку", QMessageBox.ButtonRole.AcceptRole)
         folder_btn = box.addButton("Показати папку", QMessageBox.ButtonRole.ActionRole)
@@ -640,7 +875,10 @@ class MainWindow(QMainWindow):
         box.exec()
         clicked = box.clickedButton()
         if clicked is page_btn:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(primary) / "quest.html")))
+            html_path = Path(primary) / PAGE_DIR / "quest.html"
+            if not html_path.is_file():
+                html_path = Path(primary) / "quest.html"
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(html_path)))
         elif clicked is folder_btn:
             QDesktopServices.openUrl(QUrl.fromLocalFile(primary))
 
@@ -715,6 +953,25 @@ class MainWindow(QMainWindow):
                 return False
         return True
 
+    def reload_app(self) -> None:
+        """Quit and start the same process again (picks up portable code changes)."""
+        if self._export is not None and self._export.isRunning():
+            QMessageBox.information(self, "Збірка ще йде", "Дочекайтеся, поки квест збереться в папку.")
+            return
+        if not self._confirm_discard_all():
+            return
+        self.thumbs.shutdown()
+        self._flush_scroll_settings()
+        self._save_settings()
+        args = list(sys.argv[1:])
+        if not args:
+            args = ["-m", "quest_builder"]
+        cwd = os.getcwd() or str(Path(sys.executable).resolve().parent)
+        if not QProcess.startDetached(sys.executable, args, cwd):
+            QMessageBox.warning(self, "Перезапуск", "Не вдалося запустити Quest Builder знову.")
+            return
+        QApplication.instance().quit()
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self._export is not None and self._export.isRunning():
             QMessageBox.information(self, "Збірка ще йде", "Дочекайтеся, поки квест збереться в папку.")
@@ -724,6 +981,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.thumbs.shutdown()
+        self._flush_scroll_settings()
         self._save_settings()
         event.accept()
 
@@ -756,6 +1014,12 @@ class MainWindow(QMainWindow):
         self._last_project_path = str(settings.value("lastProject") or "")
         self.browser1.set_directory(str(settings.value("dir1") or default_dir()), remember=False)
         self.browser2.set_directory(str(settings.value("dir2") or default_dir()), remember=False)
+        left_mode = str(settings.value("leftMode") or "blocks")
+        self.set_left_mode("tree" if left_mode == "tree" else "blocks")
+        game_root = str(settings.value("gameProjectRoot") or "")
+        if game_root and Path(game_root).is_dir():
+            # Only restore the tree; do not auto-open marker quest (lastProject handles that).
+            QTimer.singleShot(0, lambda r=game_root: self._restore_game_project_tree(r))
 
     def _remember_project(self, path: str) -> None:
         resolved = str(Path(path).resolve()) if path else ""
@@ -763,6 +1027,49 @@ class MainWindow(QMainWindow):
         settings = self._settings()
         settings.setValue("lastProject", resolved)
         settings.sync()
+
+    @staticmethod
+    def _scroll_key(path: str) -> str:
+        return str(Path(path).resolve()).replace("\\", "/")
+
+    def remember_scroll_for(self, path: str, y: int) -> None:
+        """Persist editor scroll for a quest path (no dirty flag)."""
+        if not path:
+            return
+        settings = self._settings()
+        settings.beginGroup("scrollY")
+        settings.setValue(self._scroll_key(path), max(0, int(y or 0)))
+        settings.endGroup()
+
+    def remember_scroll(self, y: int) -> None:
+        session = self.workspace.active_session()
+        if not session or not session.project_path:
+            return
+        self.remember_scroll_for(session.project_path, y)
+
+    def _read_scroll(self, path: str) -> int | None:
+        if not path:
+            return None
+        settings = self._settings()
+        settings.beginGroup("scrollY")
+        raw = settings.value(self._scroll_key(path))
+        settings.endGroup()
+        if raw is None or raw == "":
+            return None
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return None
+
+    def _flush_scroll_settings(self) -> None:
+        for session in self.workspace.sessions.values():
+            if not session.project_path:
+                continue
+            try:
+                y = int(session.editor.scroll_y())
+            except Exception:
+                y = 0
+            self.remember_scroll_for(session.project_path, y)
 
     def restore_last_project(self) -> None:
         """Open the last saved/opened quest, or warn and keep a new blank quest."""
@@ -799,6 +1106,11 @@ class MainWindow(QMainWindow):
         settings.setValue("exportDir", self._export_dir)
         settings.setValue("exportDriveDir", self._export_drive_dir)
         settings.setValue("lastProject", self._last_project_path or "")
+        settings.setValue("gameProjectRoot", self.game_project_root or "")
+        settings.setValue(
+            "leftMode",
+            "tree" if self.left_stack.currentIndex() == 0 else "blocks",
+        )
         settings.setValue("dir1", str(self.browser1.current))
         settings.setValue("dir2", str(self.browser2.current))
         settings.sync()

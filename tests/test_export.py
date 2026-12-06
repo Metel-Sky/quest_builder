@@ -5,10 +5,13 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
-
 from quest_builder.export_game import export_game_quest
-from quest_builder.export_quest import _dialog_text, assemble, safe_folder_name
+from quest_builder.export_quest import (
+    _dialog_text,
+    assemble,
+    quest_media_base,
+    safe_folder_name,
+)
 from quest_builder.thumbs import exported_preview, resolve_media_path
 from quest_builder.models import Block, Document, ListNode, reidentify
 from quest_builder.ui.file_browser import _nested
@@ -60,19 +63,20 @@ class ExportTests(unittest.TestCase):
                     Block(type="video", path=str(root / "немає.webm")),
                 ],
             )
-            with patch("quest_builder.export_quest.extract_video_frame", return_value=False):
-                folder = assemble(document, parent)
-            self.assertTrue((folder / "quest.html").is_file())
+            folder = assemble(document, parent)
             self.assertTrue((folder / "quest.md").is_file())
-            self.assertTrue((folder / "quest.json").is_file())
-            self.assertTrue((folder / "quest.game.json").is_file())
+            self.assertTrue((folder / "page" / "quest.html").is_file())
+            self.assertTrue((folder / "page" / "quest.json").is_file())
+            self.assertTrue((folder / "page" / "quest.game.json").is_file())
+            self.assertFalse((folder / "quest.html").exists())
             self.assertTrue((folder / "media" / "кадр.png").is_file())
             self.assertTrue((folder / "media" / "door.webm").is_file())
-            html = (folder / "quest.html").read_text(encoding="utf-8")
+            self.assertFalse((folder / "media" / "previews").exists())
+            html = (folder / "page" / "quest.html").read_text(encoding="utf-8")
             markdown = (folder / "quest.md").read_text(encoding="utf-8")
-            self.assertNotIn("<video", html.lower())
+            self.assertIn('<video controls', html)
+            self.assertIn('src="../media/door.webm"', html)
             self.assertIn("<img", html)
-            self.assertIn("Немає кадру", html)
             self.assertIn("&lt;b&gt;", html)
             self.assertIn("&lt;x&gt;", html)
             self.assertIn("<summary>Умови</summary>", html)
@@ -85,8 +89,8 @@ class ExportTests(unittest.TestCase):
             self.assertIn('class="quest-button">світ</span>', html)
             self.assertIn("Привіт **світ**", markdown)
             self.assertNotIn('quest-button">Відео', html)
-            self.assertIn("перший кадр", markdown)
-            saved = json.loads((folder / "quest.json").read_text(encoding="utf-8"))
+            self.assertNotIn("перший кадр", markdown)
+            saved = json.loads((folder / "page" / "quest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["title"], "A <b>")
             self.assertEqual(Document.from_dict(saved).blocks[2].items[0].children[0].text, "Дитина <x>")
 
@@ -110,9 +114,8 @@ class ExportTests(unittest.TestCase):
                     Block(type="image", path=str(image), media_width=240),
                 ],
             )
-            with patch("quest_builder.export_quest.extract_video_frame", return_value=False):
-                folder = assemble(document, parent)
-            html_text = (folder / "quest.html").read_text(encoding="utf-8")
+            folder = assemble(document, parent)
+            html_text = (folder / "page" / "quest.html").read_text(encoding="utf-8")
             markdown = (folder / "quest.md").read_text(encoding="utf-8")
             self.assertIn(FG["green"], html_text)
             self.assertIn(FG["red"], html_text)
@@ -134,23 +137,23 @@ class ExportTests(unittest.TestCase):
                     Block(type="text", markdown=f"Дивись {image}"),
                 ],
             )
-            with patch("quest_builder.export_quest.extract_video_frame", return_value=False):
-                folder = assemble(document, parent)
-            html_text = (folder / "quest.html").read_text(encoding="utf-8")
+            folder = assemble(document, parent)
+            html_text = (folder / "page" / "quest.html").read_text(encoding="utf-8")
             markdown = (folder / "quest.md").read_text(encoding="utf-8")
             self.assertIn("Запуск медіа", html_text)
             self.assertIn("Запуск медіа", markdown)
             self.assertIn("`media/кадр.png`", markdown)
-            self.assertIn(">media/кадр.png<", html_text)
+            self.assertIn(">../media/кадр.png<", html_text)
             self.assertNotIn(str(image), markdown)
             self.assertNotIn(str(image), html_text)
-            saved = json.loads((folder / "quest.json").read_text(encoding="utf-8"))
+            saved = json.loads((folder / "page" / "quest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["blocks"][0]["path"], "media/кадр.png")
             self.assertIn("media/кадр.png", saved["blocks"][1]["markdown"])
             self.assertNotIn(str(image), json.dumps(saved))
             self.assertIn("Дивись media/кадр.png", markdown)
             self.assertTrue((folder / "media" / "кадр.png").is_file())
             self.assertIn("<img", html_text)
+            self.assertIn('src="../media/', html_text)
 
     def test_dialog_is_one_block_without_entities(self) -> None:
         stored = (
@@ -173,9 +176,17 @@ class ExportTests(unittest.TestCase):
             shot = root / "media" / "previews" / "door.webm.png"
             shot.parent.mkdir()
             shot.write_bytes(PNG)
+            page_json = root / "page" / "quest.json"
+            page_json.parent.mkdir()
+            page_json.write_text("{}", encoding="utf-8")
             self.assertEqual(resolve_media_path("media/door.webm", str(root)), str(video))
             self.assertEqual(exported_preview("media/door.webm", str(root)), str(shot))
             self.assertEqual(resolve_media_path(str(video), ""), str(video))
+            self.assertEqual(quest_media_base(page_json), str(root.resolve()))
+            self.assertEqual(
+                resolve_media_path("media/door.webm", quest_media_base(page_json)),
+                str(video.resolve()),
+            )
 
     def test_flat_game_export_maps_dialog_media_buttons_and_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -291,9 +302,8 @@ class ExportTests(unittest.TestCase):
 
             parent = Path(tmp) / "out"
             parent.mkdir()
-            with patch("quest_builder.export_quest.extract_video_frame", return_value=False):
-                folder = assemble(document, parent)
-            written = json.loads((folder / "quest.game.json").read_text(encoding="utf-8"))
+            folder = assemble(document, parent)
+            written = json.loads((folder / "page" / "quest.game.json").read_text(encoding="utf-8"))
             self.assertEqual(written["steps"][0]["image"], "lisa_room.png")
             self.assertEqual(written["steps"][0]["dialog"]["uk"], "Привіт, це Ліза.")
 

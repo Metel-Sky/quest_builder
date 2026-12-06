@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QUrl, QUrlQuery
+from PySide6.QtCore import QBuffer, QByteArray, QFile, QIODevice, QObject, QUrl, QUrlQuery
 from PySide6.QtWebEngineCore import QWebEngineUrlRequestJob, QWebEngineUrlScheme, QWebEngineUrlSchemeHandler
 
 SCHEME = b"qbmedia"
@@ -136,9 +136,28 @@ class MediaSchemeHandler(QWebEngineUrlSchemeHandler):
         mime = _MIME.get(path.suffix.lower(), "application/octet-stream").encode("ascii")
         range_hdr = _header(job.requestHeaders(), b"Range")
         span = _parse_range(range_hdr, size)
-        start, end = span if span else (0, max(0, size - 1))
-        length = max(0, end - start + 1) if size else 0
 
+        # Full-file replies: stream via QFile (video can be hundreds of MB).
+        if span is None:
+            handle = QFile(str(path))
+            if not handle.open(QIODevice.OpenModeFlag.ReadOnly):
+                job.fail(QWebEngineUrlRequestJob.Error.RequestDenied)
+                return
+            self._retain(handle, job)
+            headers = {
+                QByteArray(b"Accept-Ranges"): QByteArray(b"bytes"),
+                QByteArray(b"Content-Length"): QByteArray(str(size).encode("ascii")),
+                QByteArray(b"Access-Control-Allow-Origin"): QByteArray(b"*"),
+            }
+            try:
+                job.setAdditionalResponseHeaders(headers)
+            except Exception:
+                pass
+            job.reply(mime, handle)
+            return
+
+        start, end = span
+        length = max(0, end - start + 1) if size else 0
         # Prefer a sliced QBuffer so Range responses are exact without relying on 206 status.
         try:
             with path.open("rb") as handle:
@@ -160,11 +179,10 @@ class MediaSchemeHandler(QWebEngineUrlSchemeHandler):
             QByteArray(b"Accept-Ranges"): QByteArray(b"bytes"),
             QByteArray(b"Content-Length"): QByteArray(str(len(data)).encode("ascii")),
             QByteArray(b"Access-Control-Allow-Origin"): QByteArray(b"*"),
-        }
-        if span is not None:
-            headers[QByteArray(b"Content-Range")] = QByteArray(
+            QByteArray(b"Content-Range"): QByteArray(
                 f"bytes {start}-{start + len(data) - 1}/{size}".encode("ascii")
-            )
+            ),
+        }
         try:
             job.setAdditionalResponseHeaders(headers)
         except Exception:

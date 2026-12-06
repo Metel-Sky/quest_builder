@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
 import re
 import shutil
+from ctypes import wintypes
 
 from PySide6.QtCore import QEvent, QMimeData, QSize, Qt, Signal, QUrl, QFileSystemWatcher, QTimer
 from PySide6.QtGui import QColor, QCursor, QDesktopServices, QDrag, QIcon, QKeySequence, QPixmap
@@ -27,11 +29,45 @@ from PySide6.QtWidgets import (
 from quest_builder.models import MIME_FILE, kind_of
 from quest_builder.ui.paint import cover_tile, placeholder_tile, with_play_badge
 from quest_builder.ui.thumb_hub import ThumbHub
+from quest_builder.ui.win_icons import back_icon, forward_icon, up_icon
 
 ROLE_PATH = Qt.ItemDataRole.UserRole
 ROLE_KIND = Qt.ItemDataRole.UserRole + 1
 TILE_W = 120
 TILE_H = 72
+
+FO_DELETE = 0x0003
+FOF_ALLOWUNDO = 0x0040
+FOF_NOCONFIRMATION = 0x0010
+FOF_SILENT = 0x0004
+
+
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", wintypes.LPCWSTR),
+        ("pTo", wintypes.LPCWSTR),
+        ("fFlags", wintypes.WORD),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", wintypes.LPVOID),
+        ("lpszProgressTitle", wintypes.LPCWSTR),
+    ]
+
+
+def _send_to_recycle(paths: list[Path]) -> None:
+    """Move paths to the Windows Recycle Bin (undoable)."""
+    if not paths:
+        return
+    joined = "\0".join(str(path) for path in paths) + "\0"
+    buf = ctypes.create_unicode_buffer(joined)
+    op = _SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = ctypes.cast(buf, wintypes.LPCWSTR)
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+    result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if result:
+        raise OSError(f"Не вдалося видалити (код {result})")
 
 
 def _nested(folder: Path, destination: Path) -> bool:
@@ -127,6 +163,9 @@ class FileList(QListWidget):
         item = self.itemAt(event.pos())
         menu = QMenu(self)
         if item is not None:
+            if not item.isSelected():
+                self.clearSelection()
+                item.setSelected(True)
             self.setCurrentItem(item)
             menu.addAction("Вирізати", self.cut_requested.emit)
             menu.addAction("Перейменувати", self.rename_requested.emit)
@@ -153,20 +192,22 @@ class FileList(QListWidget):
         return mime
 
     def startDrag(self, supported_actions):  # noqa: N802 — Qt API
-        item = self.itemAt(self.viewport().mapFromGlobal(QCursor.pos()))
-        if item is None:
-            item = self.currentItem()
-        if item is None:
-            return
-        self.clearSelection()
-        self.setCurrentItem(item)
-        item.setSelected(True)
-        mime = self.mimeData([item])
+        items = [item for item in self.selectedItems() if item is not None]
+        if not items:
+            item = self.itemAt(self.viewport().mapFromGlobal(QCursor.pos()))
+            if item is None:
+                item = self.currentItem()
+            if item is None:
+                return
+            items = [item]
+            self.setCurrentItem(item)
+            item.setSelected(True)
+        mime = self.mimeData(items)
         if not mime.urls():
             return
         drag = QDrag(self)
         drag.setMimeData(mime)
-        icon = item.icon()
+        icon = items[0].icon()
         if not icon.isNull():
             pixmap = icon.pixmap(QSize(TILE_W, TILE_H))
             drag.setPixmap(pixmap)
@@ -236,26 +277,22 @@ class FileBrowser(QWidget):
 
     def __init__(self, title: str, thumbs: ThumbHub) -> None:
         super().__init__()
+        # MainWindow may reassign objectName to "panelCard" for chrome.
         self.setObjectName("browser")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.thumbs = thumbs
         self.current = Path.home()
         self._back: list[Path] = []
-        self.folder_title = QLabel(title)
-        self.folder_title.setObjectName("folderTitle")
-        self.folder_title.setCursor(Qt.CursorShape.ArrowCursor)
-        self.folder_title.installEventFilter(self)
-        self._title_hits = 0
-        self._title_hit_timer = QTimer(self)
-        self._title_hit_timer.setSingleShot(True)
-        self._title_hit_timer.setInterval(1200)
-        self._title_hit_timer.timeout.connect(lambda: setattr(self, "_title_hits", 0))
+        self._forward: list[Path] = []
         self.meta = QLabel("")
         self.meta.setObjectName("folderMeta")
 
-        self.back_btn = self._button("Назад", "Попередня папка")
-        self.up_btn = self._button("Вгору", "Батьківська папка")
+        self.back_btn = self._icon_button(back_icon(), "Назад")
+        self.forward_btn = self._icon_button(forward_icon(), "Вперед")
+        self.up_btn = self._icon_button(up_icon(), "Вгору")
         self.open_btn = self._button("Відкрити", "Обрати папку")
         self.back_btn.clicked.connect(self.go_back)
+        self.forward_btn.clicked.connect(self.go_forward)
         self.up_btn.clicked.connect(self.go_up)
         self.open_btn.clicked.connect(self.pick_folder)
 
@@ -264,8 +301,10 @@ class FileBrowser(QWidget):
         self.path_edit.returnPressed.connect(self._path_entered)
 
         nav = QHBoxLayout()
-        nav.setSpacing(6)
+        nav.setSpacing(4)
+        nav.setContentsMargins(0, 0, 0, 0)
         nav.addWidget(self.back_btn)
+        nav.addWidget(self.forward_btn)
         nav.addWidget(self.up_btn)
         nav.addWidget(self.path_edit, 1)
         nav.addWidget(self.open_btn)
@@ -282,7 +321,8 @@ class FileBrowser(QWidget):
         self.files.setWordWrap(True)
         self.files.setSpacing(6)
         self.files.setUniformItemSizes(True)
-        self.files.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.files.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.files.setSelectionRectVisible(True)
         self.files.setDragEnabled(True)
         self.files.setAcceptDrops(True)
         self.files.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
@@ -306,9 +346,9 @@ class FileBrowser(QWidget):
         self.thumbs.ready.connect(self._on_thumb)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 8)
+        # Right 7px: scrollbar sits on the list’s right edge → 7px from the card.
+        layout.setContentsMargins(10, 8, 7, 8)
         layout.setSpacing(6)
-        layout.addWidget(self.folder_title)
         layout.addLayout(nav)
         layout.addWidget(self.meta)
         layout.addWidget(self.files, 1)
@@ -317,45 +357,21 @@ class FileBrowser(QWidget):
         button = QToolButton()
         button.setText(text)
         button.setToolTip(tip)
-        button.setObjectName("quiet")
+        button.setObjectName("browserNav")
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         return button
 
-    def eventFilter(self, obj, event):  # noqa: N802
-        if obj is self.folder_title and event.type() == QEvent.Type.MouseButtonRelease:
-            if event.button() == Qt.MouseButton.LeftButton:
-                self._on_folder_title_click()
-                return True
-        return super().eventFilter(obj, event)
-
-    def _on_folder_title_click(self) -> None:
-        name = (self.current.name if self.current else "").casefold()
-        if name not in {"desktop", "робочий стіл"}:
-            self._title_hits = 0
-            return
-        self._title_hit_timer.stop()
-        self._title_hits += 1
-        if self._title_hits >= 30:
-            self._title_hits = 0
-            self._reveal_pack_note()
-            return
-        self._title_hit_timer.start()
-
-    def _reveal_pack_note(self) -> None:
-        try:
-            mod = __import__("quest_builder.ui._pack", fromlist=["*"])
-            html = (getattr(mod, "load_note", lambda: "")() or "").strip()
-        except Exception:
-            html = ""
-        if not html:
-            return
-        box = QMessageBox(self)
-        box.setWindowTitle("Quest Builder")
-        box.setIcon(QMessageBox.Icon.NoIcon)
-        box.setTextFormat(Qt.TextFormat.RichText)
-        box.setText(html)
-        box.setStandardButtons(QMessageBox.StandardButton.Ok)
-        box.exec()
+    def _icon_button(self, icon, tip: str) -> QToolButton:
+        button = QToolButton()
+        button.setIcon(icon)
+        button.setIconSize(QSize(16, 16))
+        button.setToolTip(tip)
+        button.setObjectName("browserNavIcon")
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setAutoRaise(False)
+        return button
 
     def set_directory(self, path: str, remember: bool = False) -> None:
         target = Path(os.path.abspath(os.path.expanduser(path))) if path else Path.home()
@@ -372,6 +388,7 @@ class FileBrowser(QWidget):
             self._back.append(self.current)
             if len(self._back) > 40:
                 self._back = self._back[-40:]
+            self._forward.clear()
         self.current = path
         self._load()
         self.directory_changed.emit(str(self.current))
@@ -379,7 +396,15 @@ class FileBrowser(QWidget):
     def go_back(self) -> None:
         if not self._back:
             return
+        self._forward.append(self.current)
         path = self._back.pop()
+        self.go(path, remember=False)
+
+    def go_forward(self) -> None:
+        if not self._forward:
+            return
+        self._back.append(self.current)
+        path = self._forward.pop()
         self.go(path, remember=False)
 
     def go_up(self) -> None:
@@ -402,8 +427,8 @@ class FileBrowser(QWidget):
 
     def _load(self) -> None:
         self.path_edit.setText(str(self.current))
-        self.folder_title.setText(self.current.name or str(self.current))
         self.back_btn.setEnabled(bool(self._back))
+        self.forward_btn.setEnabled(bool(self._forward))
         self.up_btn.setEnabled(self.current.parent != self.current)
         self.watcher.blockSignals(True)
         try:
@@ -472,6 +497,26 @@ class FileBrowser(QWidget):
             return None
         return path
 
+    def _selected_paths(self) -> list[Path]:
+        paths: list[Path] = []
+        missing = False
+        for item in self.files.selectedItems():
+            raw = item.data(ROLE_PATH)
+            if not raw:
+                continue
+            path = Path(raw)
+            if path.exists():
+                paths.append(path)
+            else:
+                missing = True
+        if missing and not paths:
+            self.message.emit("Файлу вже немає")
+            self._load()
+            return []
+        if not paths:
+            self.message.emit("Спочатку оберіть файл")
+        return paths
+
     def rename_current(self) -> None:
         path = self._current_path()
         if path is None:
@@ -507,16 +552,20 @@ class FileBrowser(QWidget):
         self._select_path(target)
 
     def delete_current(self) -> None:
-        path = self._current_path()
-        if path is None:
+        paths = self._selected_paths()
+        if not paths:
             return
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("Видалити")
-        if path.is_dir():
-            box.setText(f"Видалити папку «{path.name}» і все, що всередині?")
+        if len(paths) == 1:
+            path = paths[0]
+            if path.is_dir():
+                box.setText(f"Перемістити папку «{path.name}» у Кошик?")
+            else:
+                box.setText(f"Перемістити «{path.name}» у Кошик?")
         else:
-            box.setText(f"Видалити файл «{path.name}»?")
+            box.setText(f"Перемістити у Кошик: {len(paths)} елементів?")
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         box.button(QMessageBox.StandardButton.Yes).setText("Видалити")
         box.button(QMessageBox.StandardButton.No).setText("Скасувати")
@@ -524,23 +573,26 @@ class FileBrowser(QWidget):
         if box.exec() != QMessageBox.StandardButton.Yes:
             return
         try:
-            if path.is_dir():
-                shutil.rmtree(path)
-            else:
-                path.unlink()
+            _send_to_recycle(paths)
         except OSError as exc:
             self.message.emit(str(exc))
             return
         self._load()
+        for browser in list(_browsers):
+            if browser is not self:
+                browser._load()
 
     def cut_current(self) -> None:
-        path = self._current_path()
-        if path is None:
+        paths = self._selected_paths()
+        if not paths:
             return
-        _clip.paths = [str(path)]
+        _clip.paths = [str(path) for path in paths]
         for browser in list(_browsers):
             browser._paint_cut()
-        self.message.emit(f"Вирізано: {path.name}")
+        if len(paths) == 1:
+            self.message.emit(f"Вирізано: {paths[0].name}")
+        else:
+            self.message.emit(f"Вирізано: {len(paths)}")
 
     def paste_clip(self) -> None:
         if not _clip.paths:

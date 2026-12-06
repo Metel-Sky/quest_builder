@@ -31,6 +31,8 @@ KNOWN_TYPES = {
     "video",
     "launch",
     "divider",
+    "mirror",
+    "banner",
 }
 
 
@@ -109,9 +111,14 @@ class Block:
     focus_title: bool = False
     foldable: bool = True
     children: list[Block] = field(default_factory=list)
+    # Mirror (read-only alias) → canonical block in another NPC quest.
+    ref_npc: str = ""
+    ref_doc: str = ""
+    ref_block_id: str = ""
+    ref_title: str = ""
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "id": self.id,
             "type": self.type,
             "level": self.level,
@@ -131,6 +138,12 @@ class Block:
             "foldable": self.foldable,
             "children": [child.to_dict() for child in self.children],
         }
+        if self.type == "mirror" or self.ref_npc or self.ref_doc or self.ref_block_id:
+            data["refNpc"] = self.ref_npc
+            data["refDoc"] = self.ref_doc
+            data["refBlockId"] = self.ref_block_id
+            data["refTitle"] = self.ref_title
+        return data
 
     @staticmethod
     def from_dict(data: dict) -> Block:
@@ -156,26 +169,77 @@ class Block:
             focus_title=bool(data.get("focus_title")),
             foldable=_foldable(data),
             children=[Block.from_dict(child) for child in data.get("children") or []],
+            ref_npc=str(data.get("refNpc") or data.get("ref_npc") or ""),
+            ref_doc=str(data.get("refDoc") or data.get("ref_doc") or ""),
+            ref_block_id=str(data.get("refBlockId") or data.get("ref_block_id") or ""),
+            ref_title=str(data.get("refTitle") or data.get("ref_title") or ""),
         )
+
+
+def make_mirror_block(
+    *,
+    ref_npc: str,
+    ref_doc: str,
+    ref_block_id: str,
+    ref_title: str = "",
+) -> Block:
+    """Read-only pointer to a block owned by another NPC."""
+    return Block(
+        type="mirror",
+        ref_npc=str(ref_npc or ""),
+        ref_doc=str(ref_doc or ""),
+        ref_block_id=str(ref_block_id or ""),
+        ref_title=str(ref_title or ""),
+        title=str(ref_title or ""),
+    )
+
+
+def collapse_all_dropdowns(blocks: list[Block]) -> None:
+    """Close every dropdown (and nested ones inside lists) for a compact save."""
+    for block in blocks or []:
+        if block.type == "dropdown":
+            block.open = False
+        collapse_all_dropdowns(block.children)
+        for item in block.items or []:
+            collapse_all_dropdowns(item.blocks)
+            _collapse_dropdowns_in_list(item.children)
+
+
+def _collapse_dropdowns_in_list(nodes: list[ListNode]) -> None:
+    for node in nodes or []:
+        collapse_all_dropdowns(node.blocks)
+        _collapse_dropdowns_in_list(node.children)
 
 
 @dataclass
 class Document:
     title: str = ""
     blocks: list[Block] = field(default_factory=list)
+    scroll_y: int = 0
+
+    def collapse_dropdowns(self) -> None:
+        collapse_all_dropdowns(self.blocks)
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "version": 1,
             "title": self.title,
             "blocks": [block.to_dict() for block in self.blocks],
         }
+        if self.scroll_y:
+            data["scroll_y"] = int(self.scroll_y)
+        return data
 
     @staticmethod
     def from_dict(data: dict) -> Document:
+        try:
+            scroll_y = int(data.get("scroll_y") or 0)
+        except (TypeError, ValueError):
+            scroll_y = 0
         return Document(
             title=str(data.get("title") or ""),
             blocks=[Block.from_dict(block) for block in data.get("blocks") or []],
+            scroll_y=max(0, scroll_y),
         )
 
 
@@ -217,7 +281,7 @@ def block_plain(block: Block) -> str:
         parts = [block.title.strip(), _plain_piece(block.markdown)]
         parts.extend(block_plain(child) for child in block.children)
         return "\n".join(part for part in parts if part.strip())
-    if block.type in ("columns", "column"):
+    if block.type in ("columns", "column", "banner"):
         parts = [block_plain(child) for child in block.children]
         return "\n".join(part for part in parts if part.strip())
     return ""
@@ -319,12 +383,12 @@ def _group(title: str, color: str, children: list[Block], *, focus_title: bool =
 
 
 def _variables_block() -> Block:
-    """Group: Змінні (key=value / requires) + Доп. інфо (вільні нотатки)."""
+    """Group: Змінні — рядок Var: (key=value / requires) + Доп. інфо."""
     return _group(
         "Змінні",
         "red",
         [
-            _labeled("red", "Змінні:"),
+            _labeled("red", "Var:"),
             _labeled(None, "Доп. інфо:"),
         ],
     )
@@ -362,70 +426,96 @@ def _when_controls() -> Block:
     return Block(type="text", markdown=paragraph(f"{head}{row}"))
 
 
-def _stat_unit(key: str, label: str, *, bag: str = "owner", rename: bool = False) -> str:
-    """One inline parameter: label + op buttons + single 2-digit field."""
+def _time_controls() -> Block:
+    """Час: кнопка → стрічка 10…60 / … (своє) + суфікс хв."""
+    head = f'<span style="color:{FG["orange"]};"><b>Час:</b></span> '
+    ctl = '<span class="qb-time-ctl" contenteditable="false" data-value=""></span>'
+    unit = '<span class="qb-time-unit" contenteditable="false">хв</span>'
+    return Block(type="text", markdown=paragraph(f"{head}{ctl}{unit}"))
+
+
+# Catalog for the «+» picker (key → label). Item is special (name field).
+_STAT_CATALOG = (
+    ("energy", "Енергія"),
+    ("lust", "Хтивість"),
+    ("relationship", "Відносини"),
+    ("behavior", "Поведінка"),
+    ("arousal", "Збудження"),
+    ("money", "Гроші"),
+    ("item", "item"),
+)
+
+
+def _stat_unit(
+    key: str,
+    label: str,
+    *,
+    bag: str = "owner",
+    rename: bool = False,
+    op: str = "+",
+) -> str:
+    """One inline parameter: pink label + value cell (± before number)."""
     pink = FG["pink"]
+    sign = "-" if op == "-" else "+"
+    text = label if label.endswith(":") else f"{label}:"
     if rename:
         name = (
             f'<span class="qb-stat-label" contenteditable="true" '
-            f'spellcheck="false" style="color:{pink};">{html.escape(label)}</span>'
+            f'spellcheck="false" style="color:{pink};">{html.escape(text)}</span>'
         )
     else:
         name = (
             f'<span class="qb-stat-label" style="color:{pink};">'
-            f"<b>{html.escape(label)}</b></span>"
+            f"<b>{html.escape(text)}</b></span>"
         )
-    ctl = (
-        f'<span class="qb-stat-ctl" contenteditable="false" '
-        f'data-stat="{html.escape(key)}" data-bag="{html.escape(bag)}" '
-        f'data-op="+" data-a=""></span>'
-    )
+    if key == "item":
+        ctl = (
+            f'<span class="qb-stat-ctl qb-stat-item-ctl" contenteditable="false" '
+            f'data-stat="item" data-bag="{html.escape(bag)}" data-item=""></span>'
+        )
+    else:
+        ctl = (
+            f'<span class="qb-stat-ctl" contenteditable="false" '
+            f'data-stat="{html.escape(key)}" data-bag="{html.escape(bag)}" '
+            f'data-op="{sign}" data-a="" data-item=""></span>'
+        )
     return (
-        f'<span class="qb-stat-unit" contenteditable="false">{name}{ctl}</span>'
+        f'<span class="qb-stat-unit" contenteditable="false" '
+        f'data-stat-key="{html.escape(key)}">{name}{ctl}</span>'
     )
 
 
 def _stats_interactive() -> Block:
-    """Owner stats row + Alex stats row (energy / arousal / custom)."""
+    """Стати (Alex): + defaults · Owner: + defaults — add more via + menus."""
     pink = FG["pink"]
-    # 4 spaces + tab before the first parameter.
-    gap = ("\u00a0" * 4) + "\t"
-    owner_head = (
-        f'<span style="color:#ffffff;"><b>Стати</b></span> '
-        f'(<span style="color:{pink};"><b>owner</b></span>):{gap}'
-    )
-    owner = owner_head + "".join(
-        _stat_unit(key, label)
-        for key, label in (
-            ("lust", "Хтивість"),
-            ("relationship", "Відносини"),
-            ("behavior", "Поведінка"),
-            ("arousal", "Збудження"),
+    gap = "\u00a0\u00a0"
+    alex_units = _stat_unit("energy", "Енергія", bag="alex", op="-")
+    owner_units = gap.join(
+        (
+            _stat_unit("relationship", "Відносини", bag="owner"),
+            _stat_unit("behavior", "Поведінка", bag="owner"),
         )
     )
-    alex_head = (
-        f'<span style="color:#ffffff;"><b>Стати</b></span> '
-        f'(<span style="color:{pink};"><b>Алекса</b></span>):{gap}'
+    head = f'<span style="color:#ffffff;"><b>Стати</b></span> '
+    # Exactly one space after «)» then +, then «:» and the units.
+    alex = (
+        f'(<span class="qb-person-name" style="color:{pink};"><b>Alex</b></span>)'
+        f' <span class="qb-stat-add" contenteditable="false" data-bag="alex"></span>:'
+        f'{gap}<span class="qb-stat-bag" data-bag="alex">{alex_units}</span>'
     )
-    alex = alex_head + "".join(
-        [
-            _stat_unit("energy", "Енергія", bag="gg"),
-            _stat_unit("arousal", "Збудження", bag="gg"),
-            _stat_unit("custom", "тощо", bag="gg", rename=True),
-        ]
+    owner = (
+        f'{gap}(<span class="qb-stat-bag-label" style="color:{pink};"><b>Owner</b></span>)'
+        f' <span class="qb-stat-add" contenteditable="false" data-bag="owner"></span>:'
+        f'{gap}<span class="qb-stat-bag" data-bag="owner">{owner_units}</span>'
     )
-    return Block(
-        type="text",
-        markdown=paragraph(owner) + paragraph(alex),
-        soft_enter=True,
-    )
+    return Block(type="text", markdown=paragraph(head + alex + owner), soft_enter=True)
 
 
 def _blank_action() -> Block:
     """Empty game screen: tap target chip + dialog + buttons."""
     return Block(
         type="dropdown",
-        title="Дія: tap on -> (місце / NPC): **Кнопка**",
+        title="Дія: tap on -> **Кнопка** (коментар)",
         open=True,
         color=FG["blue"],
         bare=True,
@@ -447,7 +537,7 @@ def _quest_template_example() -> Block:
                 "Стати (lisa):",
                 "Хтивість 10 Відносини 15 Поведінка 15 Збудження 15",
             ),
-            _labeled_value("orange", "Час:", "60 хв"),
+            _time_controls(),
             _labeled_value(None, "Телепорт:", "college.hall"),
             _labeled_value(None, "Сейв:", "foto_cab=1 gg_lisa_slut=1"),
         ],
@@ -487,12 +577,24 @@ def _quest_template_example() -> Block:
 
 def _quest_template() -> Block:
     """Blank quest scaffold with interactive when/stats controls."""
+    start = _group(
+        "Старт",
+        "yellow",
+        [
+            _labeled(None, "owner:"),
+            _labeled(None, "id:"),
+            _labeled("yellow", "Місце:"),
+            _labeled(None, "Передумова:"),
+            _when_controls(),
+            _time_controls(),
+        ],
+    )
     end = _group(
         "Кінець кроку",
         "red",
         [
             _stats_interactive(),
-            _labeled("orange", "Час:"),
+            _time_controls(),
             _labeled(None, "Телепорт:"),
             _labeled(None, "Сейв:"),
         ],
@@ -501,12 +603,7 @@ def _quest_template() -> Block:
         "Крок_01",
         "orange",
         [
-            _labeled(None, "owner:"),
-            _labeled(None, "id:"),
-            _labeled("yellow", "Місце:"),
-            _labeled(None, "Передумова:"),
-            _when_controls(),
-            _labeled("orange", "Час:"),
+            start,
             _blank_action(),
             _blank_action(),
             end,
@@ -526,7 +623,10 @@ def make_block(kind: str) -> Block:
     if kind == "columns":
         return Block(
             type="columns",
-            children=[Block(type="column"), Block(type="column")],
+            children=[
+                Block(type="column", children=[Block(type="text", markdown="")]),
+                Block(type="column", children=[Block(type="text", markdown="")]),
+            ],
         )
     if kind == "text":
         return Block(type="text", markdown="")
@@ -550,6 +650,19 @@ def make_block(kind: str) -> Block:
         return Block(type="launch")
     if kind == "divider":
         return Block(type="divider")
+    if kind == "banner":
+        return Block(
+            type="banner",
+            children=[
+                Block(type="text", markdown=paragraph("Текст банера")),
+                Block(
+                    type="text",
+                    markdown=paragraph(
+                        f'<span style="color:{FG["blue"]};"><b>Кнопка:</b></span> **Кнопка**'
+                    ),
+                ),
+            ],
+        )
     if kind == "q_quest_template":
         return _quest_template()
     if kind == "q_quest_example":
@@ -576,7 +689,7 @@ def make_block(kind: str) -> Block:
                 _labeled("blue", "Start trigger:"),
                 _labeled("yellow", "Entry conditions:"),
                 _labeled("green", "Коли:"),
-                _labeled("orange", "Час:"),
+                _time_controls(),
                 _variables_block(),
             ],
         )
@@ -588,7 +701,7 @@ def make_block(kind: str) -> Block:
                 _labeled("yellow", "Місце:"),
                 _labeled(None, "Передумова:"),
                 _labeled("green", "Коли:"),
-                _labeled("orange", "Час:"),
+                _time_controls(),
                 _variables_block(),
             ],
             focus_title=True,
@@ -633,6 +746,8 @@ def make_block(kind: str) -> Block:
         return _labeled(None, "Передумова:")
     if kind == "q_flag":
         return _variables_block()
+    if kind == "q_info":
+        return _labeled(None, "Доп. інфо:", soft=True)
     if kind == "q_end":
         # Not a separate game screen — fields land on the previous action's last button (end: true).
         return _group(
@@ -640,13 +755,13 @@ def make_block(kind: str) -> Block:
             "red",
             [
                 _stats_interactive(),
-                _labeled("orange", "Час:"),
+                _time_controls(),
                 _labeled(None, "Телепорт:"),
                 _labeled(None, "Сейв:"),
             ],
         )
     if kind == "q_time":
-        return _labeled("orange", "Час:")
+        return _time_controls()
     if kind == "q_stats":
         return _stats_interactive()
     if kind == "q_teleport":
@@ -672,3 +787,4 @@ def _stats_block() -> Block:
             f'<span style="color:{pink};"><b>{html.escape(label)}</b></span>{gap}'
         )
     return Block(type="text", markdown=paragraph("".join(parts)))
+

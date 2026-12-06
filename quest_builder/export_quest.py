@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import copy
 import html
 import json
 import os
@@ -16,14 +17,40 @@ from typing import Callable, Optional
 
 from quest_builder.markup import is_markup, paint_button_html
 from quest_builder.models import Block, Document, ListNode, kind_of
-from quest_builder.thumbs import PREVIEW_W, cache_file, extract_video_frame
 
 Progress = Optional[Callable[[str], None]]
+
+# HTML + JSON live here; media/ and quest.md stay at the quest root.
+PAGE_DIR = "page"
 
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL"}
 _RESERVED.update(f"COM{i}" for i in range(1, 10))
 _RESERVED.update(f"LPT{i}" for i in range(1, 10))
+
+
+def quest_media_base(quest_file: str | Path) -> str:
+    """Folder that contains ``media/`` for an opened quest.json / quest.html."""
+    folder = Path(quest_file).resolve().parent
+    if (folder / "media").is_dir():
+        return str(folder)
+    parent = folder.parent
+    if (parent / "media").is_dir():
+        return str(parent)
+    # Fresh save under page/ before media exists — still treat quest root as parent.
+    if folder.name.casefold() == PAGE_DIR.casefold():
+        return str(parent)
+    return str(folder)
+
+
+def _page_media_rel(rel: str) -> str:
+    """``media/x`` from page/quest.html → ``../media/x``."""
+    if not rel:
+        return rel
+    normalized = rel.replace("\\", "/")
+    if normalized.startswith("media/"):
+        return f"../{normalized}"
+    return rel
 
 
 def _clear_readonly(path: Path) -> None:
@@ -155,8 +182,38 @@ def _copy_file_resilient(src: Path, dest: Path, *, attempts: int = 6) -> None:
     raise OSError(_access_denied_hint(dest)) from last_error
 
 
-def merge_tree(source: Path | str, destination: Path | str) -> None:
-    """Copy ``source`` onto ``destination`` file-by-file (safe under Drive locks)."""
+def _find_same_name(folder: Path | None, name: str) -> Path | None:
+    """Return an existing file in ``folder`` with the same basename (any case)."""
+    if folder is None or not folder.is_dir():
+        return None
+    direct = folder / name
+    try:
+        if direct.is_file():
+            return direct
+    except OSError:
+        pass
+    key = _name_key(name)
+    try:
+        for child in folder.iterdir():
+            if child.is_file() and _name_key(child.name) == key:
+                return child
+    except OSError:
+        pass
+    return None
+
+
+def merge_tree(
+    source: Path | str,
+    destination: Path | str,
+    *,
+    skip_existing: bool = False,
+) -> None:
+    """Copy ``source`` onto ``destination`` file-by-file (safe under Drive locks).
+
+    When ``skip_existing`` is True, never overwrite a file that is already in
+    the destination (same basename, case-insensitive). Extra dest files are
+    left untouched.
+    """
     source = Path(source)
     destination = Path(destination)
     if not source.is_dir():
@@ -183,6 +240,8 @@ def merge_tree(source: Path | str, destination: Path | str) -> None:
                 raise OSError(_access_denied_hint(dest_root))
             dest_root.mkdir(parents=True, exist_ok=True)
         for name in files:
+            if skip_existing and _find_same_name(dest_root, name) is not None:
+                continue
             _copy_file_resilient(Path(src_root) / name, dest_root / name)
 
 
@@ -494,6 +553,11 @@ def _block_md(block: Block, refs: dict[str, MediaRef]) -> str:
         return f"```\n{block.text.rstrip()}\n```"
     if block.type == "columns":
         return _columns_md(block, refs)
+    if block.type == "banner":
+        nested = _blocks_md(block.children, refs).strip()
+        if not nested:
+            return ""
+        return f"<div class='banner'>\n\n{nested}\n\n</div>"
     if block.type == "dropdown":
         title = _button_title(_tidy_text(block.title), block.color)
         parts = []
@@ -512,6 +576,15 @@ def _block_md(block: Block, refs: dict[str, MediaRef]) -> str:
         return _media_md(block, refs)
     if block.type == "launch":
         return _launch_md(block, refs)
+    if block.type == "mirror":
+        owner = html.escape(block.ref_npc or "NPC")
+        title = html.escape(block.ref_title or block.title or "дзеркало")
+        return (
+            f"<details open>\n<summary><span style=\"color:#E255A1\">"
+            f"↗ {owner} · {title} · дзеркало</span></summary>\n\n"
+            f"<p><i>Канон у картці {owner}; у game-експорті кроки не дублюються.</i></p>\n\n"
+            f"</details>"
+        )
     return ""
 
 
@@ -551,10 +624,6 @@ def _media_md(block: Block, refs: dict[str, MediaRef]) -> str:
         lines.append(f"![{alt}]({ref.rel})")
     else:
         lines.append(f"**Відео:** [{ref.name}]({ref.rel})")
-        if ref.preview_rel:
-            lines.append(f"![{ref.name}]({ref.preview_rel})")
-        else:
-            lines.append("_(перший кадр зняти не вдалося, нижче лише посилання на файл)_")
     return "\n\n".join(lines)
 
 
@@ -598,16 +667,11 @@ def _media_html(block: Block, refs: dict[str, MediaRef]) -> str:
             f"<p class='path'><a href=\"{link}\">{name}</a></p>"
             f"</figure>"
         )
-    if ref.preview_rel:
-        preview = html.escape(ref.preview_rel, quote=True)
-        shot = (
-            f"<div class='shot'><img src=\"{preview}\" alt=\"{name}\"{width}>"
-            f"<span class='badge' aria-hidden='true'></span></div>"
-        )
-    else:
-        shot = "<div class='shot shot-empty'>Немає кадру</div>"
     return (
-        f"<figure class='video'>{caption}{shot}"
+        f"<figure class='video'>{caption}"
+        f"<video controls playsinline preload=\"metadata\" src=\"{link}\"{width}>"
+        f"<a href=\"{link}\">{name}</a>"
+        f"</video>"
         f"<p class='path'><a href=\"{link}\">{name}</a></p>"
         f"</figure>"
     )
@@ -635,6 +699,11 @@ def _block_html(block: Block, refs: dict[str, MediaRef]) -> str:
         if not any(cell != "<div></div>" for cell in cells):
             return ""
         return f"<div class='cols'>{''.join(cells)}</div>"
+    if block.type == "banner":
+        nested = _blocks_html(block.children, refs)
+        if not nested.strip():
+            return ""
+        return f"<div class='banner'>{nested}</div>"
     if block.type == "dropdown":
         title = _button_title(_tidy_text(block.title), block.color)
         parts = []
@@ -653,6 +722,15 @@ def _block_html(block: Block, refs: dict[str, MediaRef]) -> str:
         return _media_html(block, refs)
     if block.type == "launch":
         return _launch_html(block, refs)
+    if block.type == "mirror":
+        owner = html.escape(block.ref_npc or "NPC")
+        title = html.escape(block.ref_title or block.title or "дзеркало")
+        return (
+            f"<details open><summary style=\"color:#E255A1\">"
+            f"↗ {owner} · {title} · дзеркало</summary>"
+            f"<div class='drop'><p><i>Канон у картці {owner}; "
+            f"у game-експорті кроки не дублюються.</i></p></div></details>"
+        )
     return ""
 
 
@@ -701,6 +779,13 @@ li > ul, li > ol {{ margin: 4px 0; }}
 hr {{ border: none; border-top: 1px solid #3a3a40; margin: 18px 0; }}
 .cols {{ display: flex; gap: 18px; align-items: flex-start; }}
 .cols > div {{ flex: 1; min-width: 0; }}
+.banner {{
+  border: 1px solid rgba(82, 156, 202, 0.45);
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(82, 156, 202, 0.14), rgba(154, 109, 215, 0.1));
+  padding: 12px 14px;
+  margin: 14px 0;
+}}
 pre {{
   background: #141416;
   border-radius: 8px;
@@ -709,6 +794,13 @@ pre {{
 }}
 pre code {{ background: transparent; padding: 0; }}
 img {{ max-width: 100%; height: auto; border-radius: 8px; display: block; }}
+video {{
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  display: block;
+  background: #111;
+}}
 figure {{ margin: 14px 0 18px; }}
 figcaption {{ margin-bottom: 8px; }}
 .path {{ margin: 8px 0 0; }}
@@ -722,39 +814,6 @@ figcaption {{ margin-bottom: 8px; }}
   text-decoration: none;
 }}
 .missing {{ color: #e0a0a0; }}
-.shot {{ position: relative; display: inline-block; max-width: 100%; }}
-.shot img {{ display: block; }}
-.badge {{
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 58px;
-  height: 58px;
-  margin: -29px 0 0 -29px;
-  border-radius: 50%;
-  background: rgba(0, 0, 0, 0.45);
-  border: 2px solid #fff;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-}}
-.badge:after {{
-  content: "";
-  position: absolute;
-  left: 23px;
-  top: 16px;
-  border-style: solid;
-  border-width: 12px 0 12px 18px;
-  border-color: transparent transparent transparent #fff;
-}}
-.shot-empty {{
-  min-width: 240px;
-  min-height: 120px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #2a2b30;
-  color: #aaa;
-  border-radius: 8px;
-}}
 details {{ margin: 12px 0; }}
 summary {{ cursor: pointer; font-weight: 650; }}
 .drop {{
@@ -873,11 +932,11 @@ def _collect(
     media_root: Path,
     progress: Progress,
     media_base: str = "",
+    prefer_existing: Path | None = None,
 ) -> dict[str, MediaRef]:
     from quest_builder.thumbs import resolve_media_path
 
-    previews = media_root / "previews"
-    previews.mkdir(parents=True, exist_ok=True)
+    prefer_root = Path(prefer_existing) if prefer_existing else None
     refs: dict[str, MediaRef] = {}
     by_name: dict[str, MediaRef] = {}
     for block in _walk(doc.blocks):
@@ -893,13 +952,14 @@ def _collect(
                 source=source,
                 name=prev.name,
                 rel=prev.rel,
-                preview_rel=prev.preview_rel,
                 missing=False,
             )
             continue
         resolved = resolve_media_path(source, media_base)
         src = Path(resolved)
-        if not src.is_file():
+        filename_hint = safe_file_name(src.name if src.name else (Path(source).name or "файл"))
+        kept = _find_same_name(prefer_root, filename_hint)
+        if kept is None and not src.is_file():
             refs[source] = MediaRef(
                 kind=kind,
                 source=source,
@@ -907,7 +967,20 @@ def _collect(
                 missing=True,
             )
             continue
-        nkey = _name_key(src.name)
+        if kept is None:
+            nkey = _name_key(src.name)
+            if nkey in by_name:
+                prev = by_name[nkey]
+                refs[source] = MediaRef(
+                    kind=kind,
+                    source=source,
+                    name=prev.name,
+                    rel=prev.rel,
+                    missing=False,
+                )
+                continue
+        filename = kept.name if kept is not None else safe_file_name(src.name)
+        nkey = _name_key(filename)
         if nkey in by_name:
             prev = by_name[nkey]
             refs[source] = MediaRef(
@@ -915,46 +988,25 @@ def _collect(
                 source=source,
                 name=prev.name,
                 rel=prev.rel,
-                preview_rel=prev.preview_rel,
                 missing=False,
             )
             continue
-        filename = safe_file_name(src.name)
         dest = media_root / filename
-        if dest.exists():
+        if kept is not None:
+            # Already in the quest folder — do not pull a replacement from elsewhere.
+            _say(progress, f"Вже є {filename}")
+            if not dest.exists():
+                shutil.copy2(kept, dest)
+        elif dest.exists():
             _say(progress, f"Вже є {filename}")
         else:
             _say(progress, f"Копіюю {filename}")
             shutil.copy2(src, dest)
-        preview_rel = ""
-        if kind == "video":
-            preview_name = filename + ".png"
-            preview_dest = previews / preview_name
-            _say(progress, f"Кадр {filename}")
-            cached = None
-            try:
-                cached = cache_file(src)
-            except OSError:
-                cached = None
-            ok = False
-            if cached is not None and cached.is_file() and cached.stat().st_size > 0:
-                shutil.copy2(cached, preview_dest)
-                ok = True
-            else:
-                ok = extract_video_frame(src, preview_dest, PREVIEW_W)
-                if ok and cached is not None:
-                    try:
-                        shutil.copy2(preview_dest, cached)
-                    except OSError:
-                        pass
-            if ok and preview_dest.is_file():
-                preview_rel = f"media/previews/{preview_name}"
         ref = MediaRef(
             kind=kind,
             source=source,
             name=filename,
             rel=f"media/{filename}",
-            preview_rel=preview_rel,
             missing=False,
         )
         refs[source] = ref
@@ -981,13 +1033,40 @@ def assemble(
         media = root / "media"
         media.mkdir(parents=True)
         # Resolve relative media/… against the open project, not the process cwd.
-        refs = _collect(doc, media, progress, media_base)
+        # If destination/media already has the same filename, reuse it — do not
+        # pull a replacement from other folders.
+        dest_media = destination / "media"
+        refs = _collect(
+            doc, media, progress, media_base, prefer_existing=dest_media
+        )
         _say(progress, "Записую сторінку")
-        packed = doc.to_dict()
+        # Collapse only a copy — never mutate the live editor document.
+        export_doc = copy.deepcopy(doc)
+        export_doc.collapse_dropdowns()
+        packed = export_doc.to_dict()
         _local_tree(packed, refs)
-        (root / "quest.md").write_text(_rewritten(render_markdown(doc, refs), refs), encoding="utf-8")
-        (root / "quest.html").write_text(_rewritten(render_html(doc, refs), refs), encoding="utf-8")
-        (root / "quest.json").write_text(
+        # Markdown stays at quest root (media/… paths). HTML lives in page/ → ../media/…
+        (root / "quest.md").write_text(
+            _rewritten(render_markdown(export_doc, refs), refs), encoding="utf-8"
+        )
+        page_refs = {
+            key: MediaRef(
+                kind=ref.kind,
+                source=ref.source,
+                name=ref.name,
+                rel=_page_media_rel(ref.rel),
+                preview_rel=_page_media_rel(ref.preview_rel) if ref.preview_rel else "",
+                missing=ref.missing,
+            )
+            for key, ref in refs.items()
+        }
+        page_dir = root / PAGE_DIR
+        page_dir.mkdir(parents=True, exist_ok=True)
+        (page_dir / "quest.html").write_text(
+            _rewritten(render_html(export_doc, page_refs), page_refs),
+            encoding="utf-8",
+        )
+        (page_dir / "quest.json").write_text(
             json.dumps(packed, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
@@ -1004,32 +1083,44 @@ def assemble(
                 name = Path(value).name
                 if name and (media / name).is_file():
                     step[key] = name
-        (root / "quest.game.json").write_text(
+        (page_dir / "quest.game.json").write_text(
             json.dumps(game_payload, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
         destination.mkdir(parents=True, exist_ok=True)
-        for name in ("quest.md", "quest.html", "quest.json", "quest.game.json"):
-            target = destination / name
+        dest_page = destination / PAGE_DIR
+        dest_page.mkdir(parents=True, exist_ok=True)
+
+        def _install(src: Path, target: Path) -> None:
             if target.exists():
                 try:
                     _clear_readonly(target)
                     target.unlink()
                 except OSError:
-                    # Overwrite in place if delete is locked.
                     pass
             try:
-                shutil.move(str(root / name), str(target))
+                shutil.move(str(src), str(target))
             except OSError:
-                shutil.copy2(root / name, target)
+                shutil.copy2(src, target)
                 try:
-                    (root / name).unlink()
+                    src.unlink()
                 except OSError:
                     pass
-        # Keep any media the user already put in the quest folder; only add/update
-        # files needed for this assemble. Never wipe destination/media.
-        dest_media = destination / "media"
-        merge_tree(media, dest_media)
+
+        _install(root / "quest.md", destination / "quest.md")
+        for name in ("quest.html", "quest.json", "quest.game.json"):
+            _install(page_dir / name, dest_page / name)
+        # Drop legacy copies at the quest root from older assemblies.
+        for name in ("quest.html", "quest.json", "quest.game.json"):
+            legacy = destination / name
+            if legacy.is_file():
+                try:
+                    _clear_readonly(legacy)
+                    legacy.unlink()
+                except OSError:
+                    pass
+        # Only add missing media. Never overwrite same-name files. Never delete extras.
+        merge_tree(media, dest_media, skip_existing=True)
         shutil.rmtree(media, ignore_errors=True)
     finally:
         shutil.rmtree(staging, ignore_errors=True)

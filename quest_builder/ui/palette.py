@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QDrag, QMouseEvent
+from PySide6.QtGui import QAction, QColor, QCursor, QDrag, QMouseEvent
 from PySide6.QtWidgets import (
     QColorDialog,
+    QHBoxLayout,
     QLabel,
     QMenu,
     QPushButton,
@@ -16,6 +17,7 @@ from quest_builder.models import MIME_MOVE, MIME_NEW
 from quest_builder.ui.dnd import qstr
 
 MIME_PRESET_ORDER = "application/x-quest-preset-order"
+MIME_TOOL_ORDER = "application/x-quest-tool-order"
 
 TOOLS = (
     ("heading", "Заголовок", "Розділ на сторінці"),
@@ -23,6 +25,16 @@ TOOLS = (
     ("bullets", "Маркований список", "Enter — новий пункт, Tab — вкласти"),
     ("numbered", "Нумерований список", "Enter — новий пункт, Tab — вкласти"),
     ("dropdown", "Випадаючий список", "Курсор у цьому блоці — наступний блок ляже всередину"),
+    (
+        "columns",
+        "2 колонки",
+        "Два блоки поруч в одному рядку: ліва і права колонка",
+    ),
+    (
+        "banner",
+        "Банер",
+        "Смуга з двома підблоками: текст і кнопка",
+    ),
     (
         "q_if",
         "If",
@@ -39,11 +51,11 @@ TOOLS = (
         "Коли",
         "Дні тижня + будні/вихідні (як у шаблоні квесту)",
     ),
-    ("q_time", "Час", "Скільки хвилин додає крок"),
+    ("q_time", "Час", "Хвилини: крутілка 10–60 або … (своє) + ХВ"),
     (
         "q_action",
         "Дія",
-        "Екран: tap on → місце/NPC, діалог і кнопки",
+        "Екран: tap on → кнопка (коментар), діалог і кнопки",
     ),
     ("q_dialog", "Діалог", "Зелений текст. Enter лишає рядок у цьому блоці"),
     ("q_button", "Кнопки", "Рядок із кнопкою: подвійний клік — змінити текст, + — ще одна"),
@@ -60,9 +72,14 @@ TOOLS = (
     (
         "q_stats",
         "Стати",
-        "Стати (owner) + Стати (Алекса) з випадаючим +/−/= і полем числа",
+        "Стати (Alex) / Owner з «+» меню; дефолти: енергія / відносини+поведінка",
     ),
-    ("q_flag", "Змінні", "Група: Змінні (key=value) + Доп. інфо"),
+    ("q_flag", "Змінні", "Група: Var: (key=value) + Доп. інфо"),
+    (
+        "q_info",
+        "Доп інфо",
+        "Той самий рядок, що в групі «Змінні». Enter лишає рядок у цьому блоці",
+    ),
     ("q_teleport", "Телепорт", "Куди перенести після кроку"),
     ("q_save", "Сейв", "Що записати в збереження"),
 )
@@ -79,7 +96,7 @@ PRESET_CATALOG: dict[str, tuple[str, str]] = {
     ),
     "q_action": (
         "Дія",
-        "Як у шаблоні: tap on → (місце / NPC), діалог і кнопки",
+        "Як у шаблоні: tap on → кнопка (коментар), діалог і кнопки",
     ),
     "q_end": (
         "Кінець кроку",
@@ -87,7 +104,7 @@ PRESET_CATALOG: dict[str, tuple[str, str]] = {
     ),
     "q_quest_template": (
         "Шаблон квесту",
-        "Порожній каркас: owner/id/місце/передумова, вибір днів, дві дії, кінець зі статами",
+        "Порожній каркас: група Старт (owner/id/місце/передумова/коли/час), дві дії, кінець зі статами",
     ),
     "q_media": (
         "Медіа",
@@ -176,10 +193,40 @@ def clear_preset_colors(kind: str) -> None:
     settings.remove(f"presets/hover/{kind}")
 
 
+def _default_tool_order() -> list[str]:
+    return [kind for kind, _label, _tip in TOOLS]
+
+
+def load_tool_order() -> list[str]:
+    raw = str(_preset_settings().value("tools/order") or "").strip()
+    known = {kind for kind, _label, _tip in TOOLS}
+    if raw:
+        order = [k for k in raw.split(";") if k in known]
+        for kind in _default_tool_order():
+            if kind not in order:
+                order.append(kind)
+        return order
+    return _default_tool_order()
+
+
+def save_tool_order(order: list[str]) -> None:
+    known = {kind for kind, _label, _tip in TOOLS}
+    clean = [k for k in order if k in known]
+    _preset_settings().setValue("tools/order", ";".join(clean))
+
+
+def tool_meta(kind: str) -> tuple[str, str]:
+    for item_kind, label, tip in TOOLS:
+        if item_kind == kind:
+            return label, tip
+    return kind, ""
+
+
 class ToolButton(QPushButton):
-    def __init__(self, kind: str, label: str, tip: str) -> None:
+    def __init__(self, kind: str, label: str, tip: str, *, reorderable: bool = False) -> None:
         super().__init__(label)
         self.kind = kind
+        self._reorderable = reorderable
         self.setToolTip(tip)
         self.setObjectName("tool")
         self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -205,12 +252,18 @@ class ToolButton(QPushButton):
         drag = QDrag(self)
         mime = QMimeData()
         mime.setData(MIME_NEW, self.kind.encode("utf-8"))
+        if self._reorderable:
+            mime.setData(MIME_TOOL_ORDER, self.kind.encode("utf-8"))
         drag.setMimeData(mime)
         pixmap = self.grab().scaledToWidth(180, Qt.TransformationMode.SmoothTransformation)
         drag.setPixmap(pixmap)
         drag.setHotSpot(QPoint(12, 12))
         self._press = None
-        drag.exec(Qt.DropAction.CopyAction)
+        drag.exec(
+            Qt.DropAction.CopyAction | Qt.DropAction.MoveAction
+            if self._reorderable
+            else Qt.DropAction.CopyAction
+        )
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         clicked = (
@@ -328,10 +381,14 @@ class PresetButton(ToolButton):
 
 
 class ToolGroup(QWidget):
+    """Block tools list — drag inside the group to reorder (saved)."""
+
     def __init__(self, title: str, tools, on_insert, *, open: bool = True) -> None:
         super().__init__()
         self._title = title
         self._open = open
+        self._on_insert = on_insert
+        self._catalog = {kind: (label, tip) for kind, label, tip in tools}
         mark = "▼" if open else "▶"
         self._header = QPushButton(f"{mark}  {title}")
         self._header.setObjectName("sectionToggle")
@@ -340,24 +397,119 @@ class ToolGroup(QWidget):
         self._header.clicked.connect(self._toggle)
         self._body = QWidget()
         self._body.setVisible(open)
-        body = QVBoxLayout(self._body)
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(2)
-        for kind, label, tip in tools:
-            button = ToolButton(kind, label, tip)
-            button.clicked.connect(lambda _checked=False, kind=kind: on_insert(kind))
-            body.addWidget(button)
+        self._body.setAcceptDrops(True)
+        self._layout = QVBoxLayout(self._body)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(2)
+        self._buttons: dict[str, ToolButton] = {}
+        for kind in load_tool_order():
+            if kind not in self._catalog:
+                continue
+            self._add_button(kind)
+        for kind, _label, _tip in tools:
+            if kind not in self._buttons:
+                self._add_button(kind)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self._header)
         layout.addWidget(self._body)
+        self.setAcceptDrops(True)
+
+    def _add_button(self, kind: str) -> ToolButton | None:
+        if kind not in self._catalog or kind in self._buttons:
+            return self._buttons.get(kind)
+        label, tip = self._catalog[kind]
+        button = ToolButton(kind, label, tip, reorderable=True)
+        button.clicked.connect(lambda _checked=False, kind=kind: self._on_insert(kind))
+        button.setAcceptDrops(True)
+        button.installEventFilter(self)
+        self._layout.addWidget(button)
+        self._buttons[kind] = button
+        return button
 
     def _toggle(self) -> None:
         self._open = not self._open
         self._body.setVisible(self._open)
         mark = "▼" if self._open else "▶"
         self._header.setText(f"{mark}  {self._title}")
+
+    def _current_order(self) -> list[str]:
+        order = []
+        for i in range(self._layout.count()):
+            item = self._layout.itemAt(i)
+            widget = item.widget() if item else None
+            if isinstance(widget, ToolButton):
+                order.append(widget.kind)
+        return order
+
+    def _persist_order(self) -> None:
+        save_tool_order(self._current_order())
+
+    def _reorder(self, source_kind: str, target_kind: str) -> None:
+        if source_kind == target_kind or source_kind not in self._buttons:
+            return
+        source = self._buttons[source_kind]
+        target = self._buttons.get(target_kind)
+        if target is None:
+            return
+        self._layout.removeWidget(source)
+        index = self._layout.indexOf(target)
+        if index < 0:
+            self._layout.addWidget(source)
+        else:
+            self._layout.insertWidget(index, source)
+        self._persist_order()
+
+    def _kind_from_mime(self, mime) -> str:
+        if mime is None:
+            return ""
+        if mime.hasFormat(MIME_TOOL_ORDER):
+            return bytes(mime.data(MIME_TOOL_ORDER)).decode("utf-8").strip()
+        return ""
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if not isinstance(watched, ToolButton):
+            return super().eventFilter(watched, event)
+        et = event.type()
+        mime = getattr(event, "mimeData", lambda: None)()
+        if et in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            kind = self._kind_from_mime(mime)
+            if kind and kind in self._buttons:
+                event.acceptProposedAction()
+                return True
+        elif et == QEvent.Type.Drop:
+            kind = self._kind_from_mime(mime)
+            if kind and kind in self._buttons:
+                self._reorder(kind, watched.kind)
+                event.acceptProposedAction()
+                return True
+        return super().eventFilter(watched, event)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        kind = self._kind_from_mime(event.mimeData())
+        if kind and kind in self._buttons:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        kind = self._kind_from_mime(event.mimeData())
+        if kind and kind in self._buttons:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        kind = self._kind_from_mime(event.mimeData())
+        if not kind or kind not in self._buttons:
+            event.ignore()
+            return
+        btn = self._buttons[kind]
+        self._layout.removeWidget(btn)
+        self._layout.addWidget(btn)
+        self._persist_order()
+        event.acceptProposedAction()
 
 
 class PresetGroup(QWidget):
@@ -538,28 +690,19 @@ def move_ids_from_mime(mime) -> list[str]:
 
 class Palette(QWidget):
     insert_requested = Signal(str)
-    new_requested = Signal()
-    open_requested = Signal()
     assemble_requested = Signal()
     delete_drop_requested = Signal(list)
 
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("palette")
-        self.setMinimumWidth(210)
-        self.setMaximumWidth(270)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMinimumWidth(200)
         self.setAcceptDrops(True)
 
-        brand = QLabel("Конструктор квестів")
-        brand.setObjectName("brand")
-        brand.setWordWrap(True)
-
-        new_btn = self._quiet("Новий")
-        open_btn = self._quiet("Відкрити")
-        new_btn.clicked.connect(self.new_requested.emit)
-        open_btn.clicked.connect(self.open_requested.emit)
-
         tools = QWidget()
+        tools.setObjectName("paletteTools")
+        tools.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         tools_layout = QVBoxLayout(tools)
         tools_layout.setContentsMargins(0, 0, 0, 0)
         tools_layout.setSpacing(2)
@@ -570,12 +713,18 @@ class Palette(QWidget):
         tools_layout.addStretch(1)
 
         scroll = QScrollArea()
+        scroll.setObjectName("paletteScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(tools)
         scroll.setAcceptDrops(True)
+        # Qt Base role is darker than panelCard — force the same gray as the rail.
+        scroll.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        scroll.viewport().setAutoFillBackground(True)
+        scroll.viewport().setStyleSheet("background-color: #222328;")
 
+        # Owned here; MainWindow places it under the left panelCard (5px gap).
         self.assemble_btn = self._quiet("Зібрати квест")
         self.assemble_btn.setObjectName("assemble")
         self.assemble_btn.setToolTip(
@@ -585,13 +734,9 @@ class Palette(QWidget):
         self.assemble_btn.clicked.connect(self.assemble_requested.emit)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(12, 8, 12, 12)
         layout.setSpacing(6)
-        layout.addWidget(brand)
-        layout.addWidget(new_btn)
-        layout.addWidget(open_btn)
         layout.addWidget(scroll, 1)
-        layout.addWidget(self.assemble_btn)
 
         # Children sit under the cursor; filter so canvas→palette drops still land.
         for widget in self.findChildren(QWidget):
@@ -628,6 +773,16 @@ class Palette(QWidget):
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         et = event.type()
+        # Count presses on File; do not swallow — menu still opens.
+        if getattr(watched, "_lm_src", False) and et == QEvent.Type.MouseButtonPress:
+            if event.button() == Qt.MouseButton.LeftButton:
+                try:
+                    from quest_builder.ui.layout_metrics import tick
+
+                    tick(watched)
+                except Exception:
+                    pass
+            return False
         # Let preset list handle reorder + drops from «Блоки».
         mime = getattr(event, "mimeData", lambda: None)()
         if mime is not None and (

@@ -1,5 +1,6 @@
 :root {
-  --bg: #232428;
+  --bg: #222328;
+  --root-bg: #1b1b1d; /* Qt window / corner ears outside the rounded plate */
   --fg: #ececec;
   --muted: #8d8d96;
   --hover: rgba(42, 43, 49, 0.5);
@@ -7,8 +8,13 @@
   --select: #3ecf6a;
   --chip: #3a3b42;
   --gap: 4.76px; /* was 5.6px, −15% */
-  --rail-w: 5px;
-  --rail-gap: 4.76px;
+  --rail-w: 1px;
+  --rail-gap: 10px;
+  --nest-gutter: 12px; /* was 40px — keep room on the right when deep */
+  --nest-rail: rgba(47, 107, 255, 0.5);
+  --canvas-radius-tr: 8px;
+  --canvas-radius-br: 8px;
+  --canvas-radius-bl: 8px;
 }
 
 * { box-sizing: border-box; }
@@ -16,15 +22,64 @@
 html, body {
   margin: 0;
   padding: 0;
-  background: var(--bg);
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  /* Square WebEngine ears match the window; rounded card is #canvas-shell. */
+  background: var(--root-bg);
   color: var(--fg);
   font: 18px/1.45 "Segoe UI", "Helvetica Neue", Arial, sans-serif;
-  min-height: 100%;
+  /* Match Qt file-browser scrollbars; avoid Chromium’s light track. */
+  color-scheme: dark;
+}
+
+#canvas-shell {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  background: var(--bg);
+  border: 1px solid #45464f;
+  border-top-left-radius: 0;
+  border-top-right-radius: var(--canvas-radius-tr);
+  border-bottom-left-radius: var(--canvas-radius-bl);
+  border-bottom-right-radius: var(--canvas-radius-br);
+  overflow: hidden;
+}
+
+#canvas-scroll {
+  height: 100%;
+  overflow: auto;
+  /* Keep the scrollbar inside the shell, 7px off the right border. */
+  margin-right: 7px;
+}
+
+#canvas-scroll::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+#canvas-scroll::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 5px 0;
+}
+#canvas-scroll::-webkit-scrollbar-thumb {
+  /* Same rounding as Qt file-browser scroll handles. */
+  background: #3a3a42;
+  border-radius: 4px;
+  min-height: 24px;
+}
+#canvas-scroll::-webkit-scrollbar-thumb:hover {
+  background: #4a4a54;
+}
+#canvas-scroll::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 #page {
-  padding: 18px 22px 24px;
-  min-height: 100vh;
+  position: relative;
+  background: transparent;
+  /* Left inset −5px so root handles sit closer to the canvas edge. */
+  padding: 22px 22px 24px 17px;
+  min-height: 100%;
 }
 
 .quest-title {
@@ -49,11 +104,64 @@ html, body {
 }
 
 .column.nested {
-  margin-left: 40px;
-  padding-left: 0;
+  --nest-pad: 8px;
+  /* JS (layoutNestBranches) sets --nest-branch-y / --nest-branch-w per block */
+  --nest-branch-y: 21px;
+  --nest-branch-w: 10px;
+  margin-left: var(--nest-gutter);
+  padding-left: var(--nest-pad);
   /* gap fights negative margins in WebEngine — space via margins only */
   gap: 0;
   margin-top: 0;
+  position: relative;
+  overflow: visible;
+}
+
+/*
+ * Hierarchy connectors per nested block:
+ * ::before = vertical rail segment
+ * ::after  = horizontal branch to the handle (stops at handle left edge)
+ * last child: vertical stops at the branch (L), does not go below.
+ */
+.column.nested > .block::before,
+.column.nested > .block::after {
+  content: "";
+  position: absolute;
+  background: var(--nest-rail);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.column.nested > .block::before {
+  left: calc(-1 * var(--nest-pad));
+  top: 0;
+  bottom: 0;
+  width: 1px;
+}
+
+/* Bridge the 2px sibling gap so the rail looks continuous. */
+.column.nested > .block + .block::before {
+  top: -2px;
+}
+
+.column.nested > .block.qb-field-row + .block.qb-field-row::before,
+.column.nested > .block.qb-stats-block + .block.qb-field-row::before,
+.column.nested > .block.qb-dialog-block + .block.qb-buttons-block::before {
+  top: 0;
+}
+
+.column.nested > .block::after {
+  left: calc(-1 * var(--nest-pad));
+  top: var(--nest-branch-y);
+  width: var(--nest-branch-w);
+  height: 1px;
+  transform: translateY(-0.5px);
+}
+
+/* Last block: L-corner — rail ends at the handle, no stub below. */
+.column.nested > .block:last-child::before {
+  bottom: auto;
+  height: var(--nest-branch-y);
 }
 
 /* Browser <p> margins were ~1em and drowned our −7px tweaks. */
@@ -104,11 +212,66 @@ html, body {
 .block:hover:not(:focus-within):not(.selected):not(.grouped) { background: var(--hover); }
 .block:focus-within,
 .block:focus-within .block { background: transparent; }
+.block.qb-mirror-block {
+  border: 1px solid rgba(226, 85, 161, 0.55);
+  border-radius: 8px;
+  background: rgba(226, 85, 161, 0.06);
+  padding: 4px 6px 6px;
+}
+
+.qb-mirror {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.qb-mirror-badge {
+  align-self: flex-start;
+  border: 1px solid rgba(226, 85, 161, 0.7);
+  background: rgba(226, 85, 161, 0.18);
+  color: #f2c2d8;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font: 600 12px/1.3 "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.qb-mirror-badge:hover {
+  background: rgba(226, 85, 161, 0.3);
+  color: #fff;
+}
+
+.qb-mirror-body {
+  pointer-events: auto;
+  opacity: 0.92;
+}
+
+.qb-mirror-nested {
+  margin-left: 0 !important;
+}
+
+.qb-mirror-source {
+  outline: 1px dashed rgba(226, 85, 161, 0.35);
+  border-radius: 6px;
+}
+
+.qb-mirror-source .handle {
+  opacity: 0.25 !important;
+  pointer-events: none !important;
+}
+
+.qb-mirror-missing {
+  color: var(--muted);
+  font-style: italic;
+  padding: 6px 2px;
+}
+
 .block.selected,
 .block.grouped {
   border-color: var(--select);
   box-shadow: 0 0 0 1px var(--select);
-  background: rgba(62, 207, 106, 0.08);
+  background: transparent;
 }
 
 .block:not([data-type="dropdown"]) > .body {
@@ -116,6 +279,8 @@ html, body {
 }
 
 .handle {
+  position: relative;
+  z-index: 1;
   flex: 0 0 18px;
   width: 18px;
   height: 22px;
@@ -257,6 +422,14 @@ html, body {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 16px;
+  width: 100%;
+  align-items: start;
+}
+
+.columns > .column {
+  min-width: 0;
+  min-height: 32px;
+  width: 100%;
 }
 
 .media {
@@ -272,6 +445,20 @@ html, body {
   border-radius: 6px;
   overflow: visible;
   max-width: 100%;
+}
+
+/* Until natural size is known / width computed for ~300px height. */
+.media-frame.is-auto-height {
+  width: auto;
+  max-height: 300px;
+}
+
+.media-frame.is-auto-height img,
+.media-frame.is-auto-height video,
+.media-frame.is-auto-height .media-well {
+  width: auto;
+  max-height: 300px;
+  height: auto;
 }
 
 .media-frame img,
@@ -305,6 +492,22 @@ html, body {
 
 .media-play:hover { background: rgba(0, 0, 0, 0.82); }
 
+.media-play-prep {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font: 700 18px/48px "Segoe UI", sans-serif;
+  text-align: center;
+  z-index: 2;
+  pointer-events: none;
+}
+
 .media-resize {
   position: absolute;
   right: -5px;
@@ -334,6 +537,16 @@ html, body {
   padding: 12px;
 }
 
+.media-frame.media-playing {
+  background: #0c0c0e;
+}
+
+.media-playing-well {
+  border: 0;
+  background: #0c0c0e;
+  padding: 0;
+}
+
 .media-path {
   color: var(--muted);
   font-size: 12px;
@@ -349,7 +562,6 @@ html, body {
   margin-top: 5px;
 }
 
-/* Space between «Стати (owner)» and «Стати (Алекса)» rows. */
 .qb-stats-block .text > p + p {
   margin-top: 5px;
 }
@@ -469,6 +681,12 @@ html, body {
   color: var(--accent);
 }
 
+.qb-stats-block .stat-add {
+  /* One space after «)» is a text node; no extra CSS gap. */
+  margin-left: 0;
+  margin-right: 4px;
+}
+
 .chip-menu {
   position: fixed;
   z-index: 80;
@@ -486,7 +704,8 @@ html, body {
 .rail {
   position: absolute;
   width: var(--rail-w);
-  border-radius: 2px;
+  border-radius: 0;
+  opacity: 0.85;
 }
 
 .rail-line {
@@ -592,16 +811,119 @@ html, body {
   width: 100%;
 }
 
-.color-btn {
-  border: 1px solid #555;
-  background: #2a2b31;
-  color: var(--fg);
-  width: 26px;
-  height: 26px;
-  border-radius: 5px;
+.block-delete,
+.block-open-owner {
+  position: absolute;
+  top: 10px;
+  z-index: 2;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #5a5b64;
+  color: #c8c8d0;
   cursor: pointer;
-  font: 700 12px/1 Georgia, serif;
-  flex: 0 0 auto;
+  opacity: 0;
+  pointer-events: none;
+  appearance: none;
+  -webkit-appearance: none;
+  font: inherit;
+  line-height: 0;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+
+.block-delete {
+  right: 4px;
+}
+
+.block-open-owner {
+  right: 26px;
+}
+
+.block-open-owner::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+  margin: 0;
+  border-style: solid;
+  border-width: 4px 0 4px 7px;
+  border-color: transparent transparent transparent currentColor;
+  transform: translate(-40%, -50%);
+  pointer-events: none;
+}
+
+/* Geometric × — UA button padding + Segoe “×” metrics were off-center. */
+.block-delete::before,
+.block-delete::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 9px;
+  height: 1.5px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 1px;
+  background: currentColor;
+  pointer-events: none;
+}
+
+.block-delete::before {
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+
+.block-delete::after {
+  transform: translate(-50%, -50%) rotate(-45deg);
+}
+
+/* Only the deepest hovered block — not ancestors while nested is under the cursor. */
+.block:hover:not(:has(.block:hover)) > .block-delete,
+.block:hover:not(:has(.block:hover)) > .block-open-owner {
+  opacity: 0.85;
+  pointer-events: auto;
+}
+
+.block-delete:hover,
+.block-open-owner:hover {
+  opacity: 1 !important;
+  background: #7a7b86;
+  color: #f2f2f4;
+}
+
+.block-open-owner:hover {
+  background: #6b4a7a;
+  color: #f2c2d8;
+}
+
+.block.qb-banner-block > .body {
+  padding-left: 10px;
+}
+
+.qb-banner {
+  width: 100%;
+  border: 1px solid rgba(82, 156, 202, 0.45);
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(82, 156, 202, 0.14), rgba(154, 109, 215, 0.1));
+  padding: 8px 10px;
+}
+
+.qb-banner-slots {
+  margin-left: 0 !important;
+  gap: 6px;
+}
+
+.qb-banner-btn {
+  margin-top: 2px;
+}
+
+.qb-banner-btn .text {
+  font-weight: 600;
 }
 
 .color-menu {
@@ -612,7 +934,7 @@ html, body {
   border-radius: 8px;
   padding: 8px;
   display: grid;
-  grid-template-columns: repeat(5, 22px);
+  grid-template-columns: repeat(6, 22px);
   gap: 6px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
@@ -773,18 +1095,206 @@ html, body {
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
 }
 
+.qb-time-ctl {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: middle;
+  margin-right: 6px;
+}
+
+.qb-time-btn {
+  box-sizing: border-box;
+  width: 44px;
+  min-width: 44px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: #555555;
+  color: #fff;
+  font: 600 14px/1 "Segoe UI", sans-serif;
+  cursor: pointer;
+  padding: 0 3px;
+  text-align: center;
+  outline: none;
+}
+
+.qb-time-btn:hover,
+.qb-time-btn.is-set {
+  background: #606060;
+}
+
+.qb-time-btn.is-edit {
+  cursor: text;
+  caret-color: #fff;
+}
+
+.qb-time-btn.is-edit:hover {
+  background: #555555;
+}
+
+.qb-time-ribbon {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 4px);
+  z-index: 95;
+  width: 48px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: #555555;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+  outline: none;
+}
+
+.qb-time-ribbon-item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 30px;
+  border: 0;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.22);
+  border-radius: 0;
+  background: transparent;
+  color: #fff;
+  font: 600 14px/1 "Segoe UI", sans-serif;
+  cursor: pointer;
+  padding: 0;
+}
+
+.qb-time-ribbon-item:last-child {
+  border-bottom: 0;
+}
+
+.qb-time-ribbon-item:hover {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.qb-time-ribbon-item.is-on {
+  background: rgba(0, 0, 0, 0.22);
+}
+
+.qb-time-unit {
+  display: inline-block;
+  font: 600 13px/1.2 "Segoe UI", sans-serif;
+  color: #cfcfd6;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+  user-select: none;
+}
+
+.qb-person-name {
+  margin-right: 0;
+}
+
+.qb-stat-bag-label {
+  margin-left: 4px;
+}
+
+.qb-stat-bag {
+  display: inline;
+}
+
+.qb-stat-add {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.qb-stats-block .text > p {
+  margin: 2px 0;
+  line-height: 32px; /* was 30px, +2 */
+}
+
 .qb-stat-unit {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   white-space: nowrap;
   vertical-align: middle;
-  margin-right: 10px;
+  margin-right: 12px;
+}
+
+/* Must beat .qb-stat-cell { padding: 0 8px 0 0 } — that rule kills left pad. */
+.qb-stat-cell.qb-stat-item-cell {
+  /* padding ≈ two spaces on each side */
+  padding: 0 2ch;
+  min-width: 2.5ch;
+  justify-content: center;
+}
+
+.qb-stat-item-text {
+  border: 0;
+  background: transparent;
+  color: #fff;
+  font: 600 14px/1 "Segoe UI", sans-serif;
+  min-width: 1.5ch;
+  width: 2ch;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+  outline: none;
+  text-align: center;
+  field-sizing: content;
+}
+
+.qb-stat-item-text::placeholder {
+  color: rgba(255, 255, 255, 0.35);
+}
+
+.stat-pick-menu {
+  min-width: 168px;
+  padding: 4px;
+}
+
+.stat-pick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+
+.stat-pick-row:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.stat-pick-name {
+  color: #e8e8ec;
+  font: 600 13px/1.2 "Segoe UI", sans-serif;
+}
+
+.stat-pick-add {
+  width: 22px;
+  height: 22px;
+  border: 1px solid #5a5b63;
+  border-radius: 5px;
+  background: #2f3036;
+  color: #e8e8ec;
+  font: 700 14px/20px "Segoe UI", sans-serif;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.stat-pick-add:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.stat-pick-empty {
+  color: #9a9aa3;
+  font: 600 12px/1.3 "Segoe UI", sans-serif;
+  padding: 8px;
 }
 
 .qb-stat-label {
   display: inline-block;
-  min-width: 1ch;
+  min-width: 0;
   outline: none;
 }
 
@@ -796,29 +1306,122 @@ html, body {
 .qb-stat-ctl {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
   vertical-align: middle;
 }
 
-select.qb-stat-op {
-  width: 42px;
-  height: 26px;
-  border: 1px solid #555;
-  border-radius: 5px;
-  background: #1f2025;
-  color: var(--fg);
-  font: 600 13px/1 "Segoe UI", sans-serif;
-  padding: 0 2px;
+.qb-stat-cell {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border: 2px solid #555555;
+  border-radius: 4px;
+  background: transparent;
+  overflow: visible;
+  /* No left pad — «+» column starts at the plaque’s left edge. */
+  padding: 0 8px 0 0;
+  box-sizing: border-box;
+  gap: 2px;
+}
+
+.qb-stat-op-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  width: 28px;
+  min-width: 28px;
+  flex: 0 0 auto;
+  z-index: 2;
+}
+
+/* Open: square off the bottom-left so it meets the hanging «−» plaque. */
+.qb-stat-cell:has(.qb-stat-op-wrap.is-open) {
+  border-bottom-left-radius: 0;
+}
+
+.qb-stat-op-btn {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #fff;
+  font: 700 15px/1 "Segoe UI", sans-serif;
+  cursor: pointer;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.qb-stat-op-btn:hover {
+  background: transparent;
+}
+
+/* Same width as «+» column; left edge flush with the upper plaque. */
+.qb-stat-op-menu {
+  position: absolute;
+  left: 50%;
+  top: calc(100% - 2px);
+  z-index: 95;
+  width: calc(100% + 1px);
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 0;
+  border: 2px solid #555555;
+  border-top: 0;
+  border-radius: 0 0 4px 4px;
+  background: transparent;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  box-sizing: border-box;
+}
+
+.qb-stat-op-opt {
+  width: 100%;
+  height: 28px;
+  border: 0;
+  border-radius: 0 0 4px 4px;
+  background: transparent;
+  color: #fff;
+  font: 700 15px/1 "Segoe UI", sans-serif;
+  cursor: pointer;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.qb-stat-op-opt:hover {
+  background: transparent;
 }
 
 .qb-stat-num {
-  width: 44px;
-  height: 26px;
-  border: 1px solid #555;
-  border-radius: 5px;
-  background: #1f2025;
-  color: var(--fg);
-  text-align: center;
-  font: 600 13px/1 "Segoe UI", sans-serif;
-  padding: 0 2px;
+  width: 36px;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #fff;
+  text-align: right;
+  font: 600 15px/1 "Segoe UI", sans-serif;
+  padding: 0;
+  margin: 0;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.qb-stat-num.is-wide {
+  width: 52px;
+}
+
+.qb-stat-num::placeholder {
+  color: rgba(255, 255, 255, 0.85);
+  text-align: right;
 }

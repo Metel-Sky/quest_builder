@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -40,6 +40,8 @@ class QuestSession:
     coalesce_key: object | None = None
     loading: bool = False
     restoring: bool = False
+    # Absolute path to Have_it_all-style project root (locations → NPCs).
+    game_project_root: str = ""
 
     def tab_title(self) -> str:
         name = (self.editor.document().title or "").strip()
@@ -75,11 +77,130 @@ class _SessionHost:
     def _refresh_chrome(self) -> None:
         self._workspace.window._refresh_chrome()
 
+    def remember_scroll(self, y: int) -> None:
+        path = self._session.project_path
+        if not path:
+            return
+        self._workspace.window.remember_scroll_for(path, y)
+
     def set_block_clipboard(self, payload: str) -> None:
         self._workspace.set_block_clipboard(self._session, payload)
 
     def get_block_clipboard(self) -> str:
         return self._workspace.get_block_clipboard()
+
+    def quest_context(self) -> dict:
+        return self._workspace.quest_context(self._session)
+
+    def open_mirror_owner(self, ref_doc: str, ref_block_id: str) -> None:
+        self._workspace.window.open_mirror_owner(ref_doc, ref_block_id)
+
+    @property
+    def game_project_root(self) -> str:
+        return self._session.game_project_root or getattr(self._workspace.window, "game_project_root", "") or ""
+
+
+class QuestTabBar(QTabBar):
+    """Tab strip whose background plaque extends under the canvas without moving label/×."""
+
+    PLAQUE = 8
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self._hover = -1
+
+    def tabSizeHint(self, index: int) -> QSize:  # noqa: N802
+        size = super().tabSizeHint(index)
+        return QSize(size.width(), size.height() + self.PLAQUE)
+
+    def minimumTabSizeHint(self, index: int) -> QSize:  # noqa: N802
+        size = super().minimumTabSizeHint(index)
+        return QSize(size.width(), size.height() + self.PLAQUE)
+
+    def tabLayoutChange(self) -> None:  # noqa: N802
+        super().tabLayoutChange()
+        self._place_close_buttons()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._place_close_buttons()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        hover = self.tabAt(event.position().toPoint())
+        if hover != self._hover:
+            self._hover = hover
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover != -1:
+            self._hover = -1
+            self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        for index in range(self.count()):
+            self._paint_tab(painter, index)
+        self._place_close_buttons()
+
+    def _upper_rect(self, rect: QRect) -> QRect:
+        return QRect(rect.x(), rect.y(), rect.width(), max(1, rect.height() - self.PLAQUE))
+
+    def _place_close_buttons(self) -> None:
+        for index in range(self.count()):
+            button = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
+            if button is None:
+                continue
+            tab = self.tabRect(index)
+            upper = self._upper_rect(tab)
+            bw = button.width()
+            bh = button.height()
+            button.move(tab.right() - bw - 6, upper.y() + max(0, (upper.height() - bh) // 2))
+
+    def _paint_tab(self, painter: QPainter, index: int) -> None:
+        rect = self.tabRect(index)
+        if not rect.isValid():
+            return
+        selected = index == self.currentIndex()
+        hovered = index == self._hover and not selected
+        if selected:
+            bg, border = QColor("#222328"), QColor("#45464f")
+            fg = QColor("#f3f3f3")
+        elif hovered:
+            bg, border = QColor("#2a2b31"), QColor("#2c2d33")
+            fg = QColor("#ececec")
+        else:
+            bg, border = QColor("#1a1b1e"), QColor("#2c2d33")
+            fg = QColor("#bdbdc6")
+
+        path = QPainterPath()
+        x = float(rect.x()) + 0.5
+        y = float(rect.y()) + 0.5
+        w = float(rect.width()) - 1.0
+        h = float(rect.height()) - 0.5
+        r = 6.0
+        path.moveTo(x, y + h)
+        path.lineTo(x, y + r)
+        path.quadTo(x, y, x + r, y)
+        path.lineTo(x + w - r, y)
+        path.quadTo(x + w, y, x + w, y + r)
+        path.lineTo(x + w, y + h)
+        path.closeSubpath()
+        painter.setPen(QPen(border, 1.0))
+        painter.setBrush(bg)
+        painter.drawPath(path)
+
+        # Label stays in the upper band; plaque below is empty fill only.
+        upper = self._upper_rect(rect).adjusted(10, 0, -22, 0)
+        painter.setPen(fg)
+        painter.drawText(
+            upper,
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            self.tabText(index),
+        )
 
 
 class _PaneFrame(QFrame):
@@ -91,11 +212,15 @@ class _PaneFrame(QFrame):
         super().__init__(parent)
         self.index = index
         self.setObjectName("questPane")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setFrameShape(QFrame.Shape.NoFrame)
+        # Full-bleed WebEngine; rounded stroke is #canvas-chrome inside the page.
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.body = QWidget(self)
+        self.body.setObjectName("questPaneBody")
+        self.body.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         body_layout = QVBoxLayout(self.body)
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(0)
@@ -126,6 +251,9 @@ class QuestWorkspace(QWidget):
 
     def __init__(self, window) -> None:
         super().__init__()
+        # objectName may be overridden by MainWindow to "panelCard".
+        self.setObjectName("questWorkspace")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.window = window
         self.sessions: dict[int, QuestSession] = {}
         self._order: list[int] = []
@@ -137,7 +265,7 @@ class QuestWorkspace(QWidget):
         self._holder = QWidget(self)
         self._holder.hide()
 
-        self.tabs = QTabBar()
+        self.tabs = QuestTabBar()
         self.tabs.setObjectName("questTabs")
         self.tabs.setDocumentMode(True)
         self.tabs.setTabsClosable(True)
@@ -151,29 +279,39 @@ class QuestWorkspace(QWidget):
         self.tabs.tabMoved.connect(self._on_tab_moved)
 
         self.new_btn = QToolButton()
-        self.new_btn.setObjectName("quiet")
+        self.new_btn.setObjectName("tabBarBtnPlus")
         self.new_btn.setText("+")
         self.new_btn.setToolTip("Нова вкладка (Ctrl+T)")
+        self.new_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.new_btn.setAutoRaise(False)
         self.new_btn.clicked.connect(lambda: self.new_session(activate=True))
 
         self.split_btn = QToolButton()
-        self.split_btn.setObjectName("quiet")
+        self.split_btn.setObjectName("tabBarBtn")
         self.split_btn.setText("⧉")
         self.split_btn.setCheckable(True)
+        self.split_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.split_btn.setAutoRaise(False)
         self.split_btn.setToolTip("Дві вкладки поруч (як у Chrome). Тягніть межу, щоб змінити ширину.")
         self.split_btn.clicked.connect(self._toggle_split)
 
-        bar = QHBoxLayout()
-        bar.setContentsMargins(6, 4, 6, 0)
+        # Left edge flush with canvas; tab plaque tucks under the canvas.
+        # Manual geometry (not VBox): Qt clamps negative layout margins to 0.
+        self._tab_row = QWidget(self)
+        self._tab_row.setObjectName("questTabRow")
+        bar = QHBoxLayout(self._tab_row)
+        bar.setContentsMargins(0, 2, 6, 0)
         bar.setSpacing(6)
         bar.addWidget(self.tabs, 1)
-        bar.addWidget(self.new_btn, 0)
-        bar.addWidget(self.split_btn, 0)
+        # Top-align with the tab label (row is taller because of the under-canvas plaque).
+        bar.addWidget(self.new_btn, 0, Qt.AlignmentFlag.AlignTop)
+        bar.addWidget(self.split_btn, 0, Qt.AlignmentFlag.AlignTop)
 
-        self.pane_split = QSplitter(Qt.Orientation.Horizontal)
+        self.pane_split = QSplitter(Qt.Orientation.Horizontal, self)
         self.pane_split.setObjectName("questPaneSplit")
         self.pane_split.setChildrenCollapsible(False)
-        self.pane_split.setHandleWidth(6)
+        # 5px gutter between split canvas cards (same as main/right split).
+        self.pane_split.setHandleWidth(5)
         self.left_pane = _PaneFrame(0)
         self.right_pane = _PaneFrame(1)
         self.left_pane.clicked.connect(self._set_active_pane)
@@ -182,13 +320,40 @@ class QuestWorkspace(QWidget):
         self.pane_split.addWidget(self.right_pane)
         self.right_pane.hide()
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
-        root.addLayout(bar)
-        root.addWidget(self.pane_split, 1)
-
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._relayout_chrome()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._relayout_chrome()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._relayout_chrome()
+
+    def _relayout_chrome(self) -> None:
+        """Stack canvas over the tab plaque so there is no black gap between them."""
+        w = max(0, self.width())
+        h = max(0, self.height())
+        if w <= 0 or h <= 0:
+            return
+        # Tab row height from content (tab sizeHint already includes PLAQUE).
+        bar = self._tab_row.layout()
+        bar_pad = 0
+        if bar is not None:
+            margins = bar.contentsMargins()
+            bar_pad = margins.top() + margins.bottom()
+        tab_h = max(
+            self.tabs.sizeHint().height() + bar_pad,
+            self.new_btn.sizeHint().height() + bar_pad,
+            24 + QuestTabBar.PLAQUE + bar_pad,
+        )
+        overlap = QuestTabBar.PLAQUE
+        canvas_y = max(0, tab_h - overlap)
+        self._tab_row.setGeometry(0, 0, w, tab_h)
+        self.pane_split.setGeometry(0, canvas_y, w, max(0, h - canvas_y))
+        # Canvas (and its top border) paints over the lower plaque of the tab.
+        self.pane_split.raise_()
 
     # --- public API used by MainWindow ---
 
@@ -210,10 +375,15 @@ class QuestWorkspace(QWidget):
         sid = next(_ids)
         host = _SessionHost(self, None)  # type: ignore[arg-type]
         editor = WebEditorHost(host)
-        session = QuestSession(sid=sid, editor=editor)
+        root = getattr(self.window, "game_project_root", "") or ""
+        session = QuestSession(sid=sid, editor=editor, game_project_root=root)
         host._session = session
         self.sessions[sid] = session
         self._order.append(sid)
+        try:
+            editor.set_game_project_root(root)
+        except Exception:
+            pass
 
         session.loading = True
         try:
@@ -259,6 +429,11 @@ class QuestWorkspace(QWidget):
 
         session.project_path = path
         session.media_base = media_base
+        session.game_project_root = getattr(self.window, "game_project_root", "") or ""
+        try:
+            session.editor.set_game_project_root(session.game_project_root)
+        except Exception:
+            pass
         session.loading = True
         try:
             session.editor.load_document(document, media_base)
@@ -355,12 +530,19 @@ class QuestWorkspace(QWidget):
         if session is self.active_session():
             self.window._refresh_chrome()
 
+    @staticmethod
+    def _undo_snap(data: dict) -> dict:
+        """Copy doc dict for undo without scroll_y (viewport is not an edit)."""
+        snap = dict(data or {})
+        snap.pop("scroll_y", None)
+        return snap
+
     def checkpoint_session(self, session: QuestSession, coalesce_key=None) -> None:
         if session.loading or session.restoring:
             return
         if coalesce_key is not None and coalesce_key == session.coalesce_key:
             return
-        snap = session.editor.document().to_dict()
+        snap = self._undo_snap(session.editor.document().to_dict())
         session.redo.clear()
         if session.undo and session.undo[-1] == snap:
             session.coalesce_key = coalesce_key
@@ -374,7 +556,7 @@ class QuestWorkspace(QWidget):
         if not session or not session.undo:
             return
         session.coalesce_key = None
-        current = session.editor.document().to_dict()
+        current = self._undo_snap(session.editor.document().to_dict())
         snap = session.undo.pop()
         session.redo.append(current)
         del session.redo[:-25]
@@ -385,7 +567,7 @@ class QuestWorkspace(QWidget):
         if not session or not session.redo:
             return
         session.coalesce_key = None
-        current = session.editor.document().to_dict()
+        current = self._undo_snap(session.editor.document().to_dict())
         snap = session.redo.pop()
         session.undo.append(current)
         del session.undo[:-25]
@@ -397,13 +579,34 @@ class QuestWorkspace(QWidget):
         if session is self.active_session():
             self.window._refresh_chrome()
 
+    def quest_context(self, session: QuestSession) -> dict:
+        from quest_builder.project import npc_name_from_quest_path, rel_doc_for
+
+        root = session.game_project_root or getattr(self.window, "game_project_root", "") or ""
+        path = session.project_path or ""
+        rel = rel_doc_for(path, root) if root and path else ""
+        npc = npc_name_from_quest_path(path) if path else ""
+        return {
+            "projectRoot": root,
+            "relDoc": rel,
+            "npc": npc,
+            "questPath": path,
+            "mediaBase": session.media_base or "",
+        }
+
     def _normalize_clipboard_media(self, session: QuestSession, payload: str) -> str:
-        """Rewrite copied media paths to source absolute files for cross-quest paste."""
+        """Rewrite copied media paths; wrap with source meta for mirror paste."""
         try:
             data = json.loads(payload or "[]")
         except Exception:
             return payload or "[]"
-        if not isinstance(data, list):
+
+        blocks = data
+        source_meta = None
+        if isinstance(data, dict) and isinstance(data.get("blocks"), list):
+            blocks = data["blocks"]
+            source_meta = data.get("source") if isinstance(data.get("source"), dict) else None
+        elif not isinstance(data, list):
             return payload or "[]"
 
         def walk(node):
@@ -422,9 +625,12 @@ class QuestWorkspace(QWidget):
                 for item in node:
                     walk(item)
 
-        walk(data)
+        walk(blocks)
+        if source_meta is None:
+            source_meta = self.quest_context(session)
+        wrapped = {"blocks": blocks, "source": source_meta}
         try:
-            return json.dumps(data, ensure_ascii=False)
+            return json.dumps(wrapped, ensure_ascii=False)
         except Exception:
             return payload or "[]"
 
@@ -436,6 +642,14 @@ class QuestWorkspace(QWidget):
 
     def get_block_clipboard(self) -> str:
         return self._block_clipboard or "[]"
+
+    def set_game_project_root(self, root: str) -> None:
+        for session in self.sessions.values():
+            session.game_project_root = root or ""
+            try:
+                session.editor.set_game_project_root(root or "")
+            except Exception:
+                pass
 
     def any_dirty(self) -> bool:
         return any(s.dirty for s in self.sessions.values())
@@ -449,7 +663,10 @@ class QuestWorkspace(QWidget):
         session.restoring = True
         session.loading = True
         try:
-            session.editor.replace_document(data)
+            payload = dict(data or {})
+            # Keep the current viewport when undoing content.
+            payload["scroll_y"] = session.editor.scroll_y()
+            session.editor.replace_document(payload)
         finally:
             session.loading = False
             session.restoring = False
@@ -542,6 +759,7 @@ class QuestWorkspace(QWidget):
         self.left_pane.style().polish(self.left_pane)
         self.right_pane.style().unpolish(self.right_pane)
         self.right_pane.style().polish(self.right_pane)
+        self._relayout_chrome()
 
     def _on_tab_current(self, index: int) -> None:
         if index < 0:

@@ -1282,7 +1282,8 @@ class MediaBlock(BlockFrame):
             self.media_kind = "image"
         self.path = block.path
         self.caption = str(block.caption or "")
-        self.media_width = block.media_width or 420
+        # 0 = size later to ~300px tall from the real aspect ratio.
+        self.media_width = int(block.media_width or 0)
         self._pixmap = QPixmap()
         self._live = False
         self.view = MediaView()

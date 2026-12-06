@@ -23,10 +23,13 @@ _FLAG_PAIR = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*[:=]\s*(-?\d+|true|false)",
 _MINUTES = re.compile(r"(\d+)\s*(?:хв|хвилин|min|minutes)?", re.I)
 
 _STAT_MAP = {
+    "енергія": "energy",
     "хтивість": "lust",
     "відносини": "relationship",
     "поведінка": "behavior",
     "збудження": "arousal",
+    "гроші": "money",
+    "money": "money",
 }
 
 _CYR = {
@@ -103,8 +106,10 @@ def _label_key(text: str) -> str:
         "передумова",
         "змінні",
         "змінна",
+        "var",
         "доп. інфо",
         "доп інфо",
+        "додаткова інформація",
         "прапорці",
         "прапорець",
         "час",
@@ -156,6 +161,8 @@ def _parse_requires(text: str) -> list[str]:
     body = _after_label(
         text,
         "Передумова:",
+        "var:",
+        "Var:",
         "Змінні:",
         "Змінна:",
         "Прапорці:",
@@ -230,6 +237,17 @@ def _parse_when(text: str) -> dict | None:
 
 
 def _parse_minutes(text: str) -> int | None:
+    # Prefer interactive control value.
+    ctl = re.search(
+        r'<span[^>]*class="[^"]*qb-time-ctl[^"]*"[^>]*data-value="([^"]*)"',
+        text or "",
+        re.I,
+    )
+    if ctl and str(ctl.group(1) or "").strip().isdigit():
+        try:
+            return int(ctl.group(1).strip())
+        except ValueError:
+            pass
     body = _after_label(text, "Час:")
     if not body:
         return None
@@ -244,7 +262,14 @@ def _parse_minutes(text: str) -> int | None:
 
 def _parse_flags(text: str) -> dict:
     body = _after_label(
-        text, "Сейв:", "Змінні:", "Змінна:", "Прапорці:", "Прапорець:"
+        text,
+        "Сейв:",
+        "var:",
+        "Var:",
+        "Змінні:",
+        "Змінна:",
+        "Прапорці:",
+        "Прапорець:",
     )
     flags: dict = {}
     for key, value in _FLAG_PAIR.findall(body):
@@ -277,18 +302,10 @@ def _stat_value(op: str, a: str, b: str = "") -> int | None:
     return abs(n)
 
 
-def _parse_stats(text: str) -> dict:
-    """Return {npc/owner: {...}, optional gg: {...}} from the stats rows."""
+def _extract_stat_ctls(text: str) -> dict[str, dict[str, int]]:
+    """Parse qb-stat-ctl spans into {bag: {stat: value}}."""
+    bags: dict[str, dict[str, int]] = {}
     plain = _plain(text)
-    if "стати" not in plain.lower():
-        return {}
-    out: dict = {}
-    recipient = "npc"
-    m = re.search(r"стати\s*\(\s*([^)]+?)\s*\)", plain, re.I)
-    if m:
-        recipient = slug_id(m.group(1), fallback="npc")
-    owner_stats: dict[str, int] = {}
-    gg: dict = {}
     for match in re.finditer(r'<span[^>]*class="[^"]*qb-stat-ctl[^"]*"[^>]*>', text or "", re.I):
         chunk = match.group(0)
         key_m = re.search(r'data-stat="([^"]+)"', chunk, re.I)
@@ -298,15 +315,35 @@ def _parse_stats(text: str) -> dict:
         op_m = re.search(r'data-op="([+=\-])"', chunk)
         a_m = re.search(r'data-a="([^"]*)"', chunk)
         bag_m = re.search(r'data-bag="([^"]*)"', chunk)
-        value = _stat_value(
-            op_m.group(1) if op_m else "+",
-            a_m.group(1) if a_m else "",
-        )
-        if value is None:
-            continue
-        bag = (bag_m.group(1) if bag_m else "owner").lower()
+        item_m = re.search(r'data-item="([^"]*)"', chunk)
+        bag = (bag_m.group(1) if bag_m else "owner").lower() or "owner"
+        if key == "item":
+            item_name = (item_m.group(1) if item_m else "").strip()
+            if not item_name:
+                near = re.search(
+                    r'class="[^"]*qb-stat-item-(?:name|text)[^"]*"[^>]*value="([^"]*)"',
+                    text or "",
+                    re.I,
+                )
+                item_name = (near.group(1) if near else "").strip()
+            if not item_name:
+                continue
+            key = slug_id(item_name, fallback="item")
+            # Text-only item plaque: presence counts as +1.
+            value = _stat_value(
+                op_m.group(1) if op_m else "+",
+                a_m.group(1) if a_m else "1",
+            )
+            if value is None:
+                value = 1
+        else:
+            value = _stat_value(
+                op_m.group(1) if op_m else "+",
+                a_m.group(1) if a_m else "",
+            )
+            if value is None:
+                continue
         if key == "custom":
-            # Prefer the editable label next to this control.
             label_m = re.search(
                 rf'qb-stat-label[^>]*>([^<]+)</span>\s*'
                 rf'<span[^>]*class="[^"]*qb-stat-ctl[^"]*"[^>]*data-stat="custom"',
@@ -315,28 +352,46 @@ def _parse_stats(text: str) -> dict:
             )
             label = _plain(label_m.group(1)) if label_m else "custom"
             key = slug_id(label, fallback="custom")
-        if bag == "gg":
-            gg[key] = value
-        else:
-            owner_stats[key] = value
+        bags.setdefault(bag, {})[key] = value
+    owner_stats = bags.setdefault("owner", {})
     for uk, en in _STAT_MAP.items():
         if en in owner_stats:
+            continue
+        # Skip energy fallback into owner when alex bag already has it.
+        if en in (bags.get("alex") or {}):
             continue
         hit = re.search(rf"{uk}\s*:?\s*([+-]?\d+)", plain, re.I)
         if hit:
             owner_stats[en] = int(hit.group(1))
-    if owner_stats:
-        out[recipient] = owner_stats
+    if not owner_stats:
+        bags.pop("owner", None)
+    return bags
+
+
+def _parse_stats(text: str) -> dict:
+    """Return {alex/owner/gg/…: {...}} from one or more stats rows."""
+    plain = _plain(text)
+    out: dict = {}
+    recipient = "npc"
+    m = re.search(r"стати\s*\(\s*([^)]+?)\s*\)", plain, re.I)
+    if m:
+        recipient = slug_id(m.group(1), fallback="npc")
+    bags = _extract_stat_ctls(text)
+    # Legacy single-group: bag=owner under Стати (Alex) → fold into recipient.
+    if "owner" in bags and "alex" not in bags and recipient not in ("owner", "npc"):
+        out[recipient] = {**out.get(recipient, {}), **bags.pop("owner")}
+    for bag, stats in bags.items():
+        if not stats:
+            continue
+        out[bag] = {**out.get(bag, {}), **stats}
     for key, value in _FLAG_PAIR.findall(plain):
         if key.lower().startswith("gg_") or key.lower().startswith("gg."):
             clean = key.split(".", 1)[-1].removeprefix("gg_").removeprefix("gg")
             clean = clean.lstrip("_") or key
             try:
-                gg[clean] = int(value)
+                out.setdefault("gg", {})[clean] = int(value)
             except ValueError:
-                gg[clean] = value
-    if gg:
-        out["gg"] = {**out.get("gg", {}), **gg}
+                out.setdefault("gg", {})[clean] = value
     return out
 
 
@@ -417,7 +472,7 @@ def _is_step_group(block: Block) -> bool:
         or title.startswith("старт")
         or any(
             _label_key(child.markdown if child.type == "text" else child.title)
-            in ("місце", "де", "коли", "передумова", "змінні", "змінна", "прапорці")
+            in ("місце", "де", "коли", "передумова", "змінні", "змінна", "var", "прапорці")
             for child in block.children
             if child.type == "text"
         )
@@ -425,13 +480,17 @@ def _is_step_group(block: Block) -> bool:
 
 
 def _iter_meta_text(children: list[Block]):
-    """Yield text blocks, including rows inside a nested «Змінні» group."""
+    """Yield text blocks, including rows inside nested «Старт» / «Змінні» groups."""
     for child in children:
         if child.type == "text":
             yield child
         elif child.type == "dropdown":
             title = _plain(child.title).lower()
-            if title.startswith("змінн") or title.startswith("прапор"):
+            if (
+                title.startswith("старт")
+                or title.startswith("змінн")
+                or title.startswith("прапор")
+            ):
                 yield from _iter_meta_text(child.children)
 
 
@@ -452,13 +511,19 @@ def _collect_step_meta(children: list[Block]) -> dict:
             "передумова",
             "змінні",
             "змінна",
+            "var",
             "прапорці",
             "прапорець",
             "entry conditions",
         ):
             requires.extend(_parse_requires(child.markdown))
-        elif key in ("доп. інфо", "доп інфо"):
-            note = _after_label(child.markdown, "Доп. інфо:", "Доп інфо:")
+        elif key in ("доп. інфо", "доп інфо", "додаткова інформація"):
+            note = _after_label(
+                child.markdown,
+                "Доп. інфо:",
+                "Доп інфо:",
+                "Додаткова інформація:",
+            )
             if note:
                 meta["info"] = note
     if requires:
@@ -475,6 +540,9 @@ def _collect_step_meta(children: list[Block]) -> dict:
 
 def _parse_end_rewards(block: Block) -> dict:
     rewards: dict = {}
+    stats_recipient = "npc"
+    owner_acc: dict[str, int] = {}
+    gg_acc: dict = {}
     for child in _iter_meta_text(block.children):
         key = _label_key(child.markdown)
         plain = child.markdown
@@ -486,7 +554,7 @@ def _parse_end_rewards(block: Block) -> dict:
             dest = _after_label(plain, "Телепорт:")
             if dest:
                 rewards["teleport"] = dest.split()[0]
-        elif key in ("сейв", "змінні", "змінна", "прапорці", "прапорець"):
+        elif key in ("сейв", "змінні", "змінна", "var", "прапорці", "прапорець"):
             flags = _parse_flags(plain)
             if flags:
                 # split gg.* into gg bag if keys look like gg_
@@ -501,17 +569,49 @@ def _parse_end_rewards(block: Block) -> dict:
                     rewards["flags"] = {**rewards.get("flags", {}), **normal}
                 if gg:
                     rewards["gg"] = {**rewards.get("gg", {}), **gg}
-        elif key in ("доп. інфо", "доп інфо"):
-            note = _after_label(plain, "Доп. інфо:", "Доп інфо:")
+        elif key in ("доп. інфо", "доп інфо", "додаткова інформація"):
+            note = _after_label(
+                plain,
+                "Доп. інфо:",
+                "Доп інфо:",
+                "Додаткова інформація:",
+            )
             if note:
                 rewards["info"] = note
-        elif key == "стати" or "стати" in _plain(plain).lower():
-            stats = _parse_stats(plain)
-            for bag, values in stats.items():
+        elif (
+            key == "стати"
+            or "стати" in _plain(plain).lower()
+            or "qb-stat-ctl" in (plain or "")
+            or any(uk in _plain(plain).lower() for uk in _STAT_MAP)
+        ):
+            text_plain = _plain(plain)
+            m = re.search(r"стати\s*\(\s*([^)]+?)\s*\)", text_plain, re.I)
+            if m:
+                stats_recipient = slug_id(m.group(1), fallback="npc")
+            bags = _extract_stat_ctls(plain)
+            # Legacy: only owner bag → accumulate into Стати (Name) recipient.
+            if "owner" in bags and "alex" not in bags:
+                owner_acc.update(bags.pop("owner"))
+            for bag, stats in bags.items():
                 if bag == "gg":
-                    rewards["gg"] = {**rewards.get("gg", {}), **values}
+                    gg_acc.update(stats)
                 else:
-                    rewards[bag] = values
+                    rewards[bag] = {**rewards.get(bag, {}), **stats}
+            for flag_key, flag_val in _FLAG_PAIR.findall(text_plain):
+                if flag_key.lower().startswith("gg_") or flag_key.lower().startswith("gg."):
+                    clean = flag_key.split(".", 1)[-1].removeprefix("gg_").removeprefix("gg")
+                    clean = clean.lstrip("_") or flag_key
+                    try:
+                        gg_acc[clean] = int(flag_val)
+                    except ValueError:
+                        gg_acc[clean] = flag_val
+    if owner_acc:
+        rewards[stats_recipient] = {
+            **rewards.get(stats_recipient, {}),
+            **owner_acc,
+        }
+    if gg_acc:
+        rewards["gg"] = {**rewards.get("gg", {}), **gg_acc}
     return rewards
 
 
@@ -596,16 +696,24 @@ def _quest_header(doc: Document) -> dict:
         "id": slug_id(title, fallback="quest"),
         "title": title,
     }
-    # Scan start block for owner:/id:
+    # Scan start area for owner:/id: (including nested «Старт» dropdown).
     for block in doc.blocks:
-        blob = " ".join(
-            [
-                _plain(block.title),
-                _plain(block.markdown),
-                _plain(block.text),
-            ]
-            + [_plain(c.markdown) for c in block.children if c.type == "text"]
-        )
+        texts = [
+            _plain(block.title),
+            _plain(block.markdown),
+            _plain(block.text),
+        ]
+        for child in block.children:
+            if child.type == "text":
+                texts.append(_plain(child.markdown))
+            elif child.type == "dropdown":
+                title = _plain(child.title).lower()
+                if title.startswith("старт"):
+                    texts.append(_plain(child.title))
+                    for nested in child.children:
+                        if nested.type == "text":
+                            texts.append(_plain(nested.markdown))
+        blob = " ".join(texts)
         owner = _OWNER_INLINE.search(blob)
         if owner:
             header["owner"] = owner.group(1).lower()
@@ -614,9 +722,20 @@ def _quest_header(doc: Document) -> dict:
             _plain(block.title).lower().startswith("старт")
             or "owner" in blob.lower()
             or block is doc.blocks[0]
+            or any(
+                c.type == "dropdown" and _plain(c.title).lower().startswith("старт")
+                for c in block.children
+            )
         ):
             # Prefer explicit quest id from start area
-            if _plain(block.title).lower().startswith("старт") or owner:
+            if (
+                _plain(block.title).lower().startswith("старт")
+                or owner
+                or any(
+                    c.type == "dropdown" and _plain(c.title).lower().startswith("старт")
+                    for c in block.children
+                )
+            ):
                 header["id"] = explicit.group(1).lower()
         if owner:
             break

@@ -17,7 +17,15 @@ from quest_builder.models import MIME_MOVE, MIME_NEW, kind_of, make_block
 from quest_builder.ui.dnd import claim_file_drop, paths_from_mime, qstr
 
 # One warm tone per nesting level: yellow, orange, red, then deeper reds.
-_LEVEL_COLORS = ("#E6C229", "#F08A24", "#E23B2F", "#C41E3A", "#8E1B3A")
+_LEVEL_COLORS = (
+    "#2F6BFF",
+    "#1EB8FF",
+    "#1AD4C4",
+    "#2FCF4A",
+    "#F0D000",
+    "#FF8A1A",
+    "#FF3B2E",
+)
 _RAIL_W = 5
 _RAIL_GAP = 8
 

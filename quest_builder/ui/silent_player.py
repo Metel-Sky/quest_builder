@@ -10,9 +10,11 @@ import threading
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QImage
 
+from quest_builder.models import VIDEO_EXT
 from quest_builder.thumbs import close_ffmpeg, ffmpeg_exe, popen_ffmpeg
 
-PLAYABLE = {".mp4", ".webm"}
+# Any container ffmpeg can decode — editor preview is muted RGB frames only.
+PLAYABLE = set(VIDEO_EXT)
 FRAME_RATE = 20
 
 _DURATION = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
