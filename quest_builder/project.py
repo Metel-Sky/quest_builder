@@ -41,16 +41,37 @@ class ProjectIndex:
     def find_quest(self, rel_doc: str) -> Path | None:
         if not rel_doc:
             return None
-        candidate = (self.root / Path(rel_doc.replace("\\", "/"))).resolve()
+        norm = rel_doc.replace("\\", "/").lstrip("./")
+        root = self.root.resolve()
+        candidate = (root / Path(norm)).resolve()
         try:
-            candidate.relative_to(self.root.resolve())
+            candidate.relative_to(root)
+            if candidate.is_file():
+                return candidate
         except ValueError:
-            return None
-        return candidate if candidate.is_file() else None
+            pass
+        try:
+            abs_path = Path(rel_doc).resolve()
+            abs_path.relative_to(root)
+            if abs_path.is_file():
+                return abs_path
+        except (OSError, ValueError):
+            pass
+        norm_cf = norm.casefold()
+        for entry in self.npcs:
+            rel = entry.rel_doc.casefold()
+            if rel == norm_cf or rel.endswith("/" + norm_cf) or norm_cf.endswith("/" + rel):
+                return entry.quest_path
+            if entry.npc.casefold() in norm_cf and Path(rel).name == Path(norm_cf).name:
+                return entry.quest_path
+        return None
 
 
 def _looks_like_npc_dir(folder: Path) -> Path | None:
-    """Return quest.json path if this folder is an NPC quest package."""
+    """Return npc.json or quest.json path if this folder is an NPC package."""
+    npc_home = folder / "npc.json"
+    if npc_home.is_file():
+        return npc_home
     for name in QUEST_NAMES:
         direct = folder / name
         if direct.is_file():
@@ -146,6 +167,12 @@ def rel_doc_for(quest_path: str | Path, project_root: str | Path) -> str:
 
 def npc_name_from_quest_path(quest_path: str | Path) -> str:
     path = Path(quest_path)
+    # …/Npc/npc.json
+    if path.name.casefold() == "npc.json":
+        return path.parent.name
+    # …/Npc/quests/<id>/quest.json
+    if path.parent.parent.name.casefold() == "quests":
+        return path.parent.parent.parent.name
     # …/Npc/page/quest.json or …/Npc/quest.json
     if path.parent.name.casefold() == "page":
         return path.parent.parent.name
@@ -235,26 +262,99 @@ def resolve_mirror_block(
     *,
     ref_doc: str,
     ref_block_id: str,
+    live_docs: dict | None = None,
 ) -> tuple[Block | None, str]:
-    """Return (source_block, media_base) or (None, "")."""
-    index = scan_project(project_root)
-    path = index.find_quest(ref_doc)
-    if path is None and ref_doc:
+    """Return (source_block, media_base) or (None, "").
+
+    ``live_docs`` maps relDoc / absolute quest path → Document for open tabs
+    (so unsaved source blocks still resolve).
+    """
+    live = live_docs or {}
+
+    def _from_live(key: str) -> tuple[Block | None, str]:
+        if not key:
+            return None, ""
+        matched_key = ""
+        doc = live.get(key) or live.get(key.replace("\\", "/"))
+        if doc is not None:
+            matched_key = key if key in live else key.replace("\\", "/")
+        else:
+            key_cf = key.replace("\\", "/").casefold()
+            for live_key, live_doc in live.items():
+                if str(live_key).replace("\\", "/").casefold() == key_cf:
+                    doc = live_doc
+                    matched_key = str(live_key)
+                    break
+        if doc is None:
+            return None, ""
+        hit = find_block_by_id(doc.blocks, ref_block_id)
+        if hit is None:
+            return None, ""
+        media = ""
+        try:
+            p = Path(matched_key)
+            if p.is_file():
+                media = media_base_for_quest(p)
+        except OSError:
+            pass
+        return hit, media
+
+    # Prefer open tabs first (covers dirty/unsaved owners).
+    hit, media = _from_live(ref_doc)
+    if hit is not None:
+        return hit, media
+
+    path = None
+    index = None
+    if project_root:
+        index = scan_project(project_root)
+        path = index.find_quest(ref_doc)
+    if path is None and ref_doc and index is not None:
         # Try matching by npc folder name in ref_doc.
         parts = Path(ref_doc.replace("\\", "/")).parts
-        npc = parts[-2] if len(parts) >= 2 and parts[-1] == "quest.json" else ""
-        if parts and parts[-1] == "quest.json" and len(parts) >= 3 and parts[-2].casefold() == "page":
+        npc = parts[-2] if len(parts) >= 2 and parts[-1].casefold() == "quest.json" else ""
+        if parts and parts[-1].casefold() == "quest.json" and len(parts) >= 3 and parts[-2].casefold() == "page":
             npc = parts[-3]
+        if not npc and parts:
+            # «Lisa/quest.json» or just an NPC folder name.
+            npc = parts[0] if len(parts) == 1 else parts[-2] if len(parts) >= 2 else parts[0]
         for entry in index.by_npc(npc):
             path = entry.quest_path
             break
-    if path is None:
-        return None, ""
-    doc = load_document(path)
-    if not doc:
-        return None, ""
-    hit = find_block_by_id(doc.blocks, ref_block_id)
-    return hit, media_base_for_quest(path)
+    if path is not None:
+        # Live tab for this absolute path?
+        hit, media = _from_live(str(path.resolve()))
+        if hit is not None:
+            return hit, media or media_base_for_quest(path)
+        if project_root:
+            try:
+                rel = path.resolve().relative_to(Path(project_root).resolve()).as_posix()
+            except ValueError:
+                rel = ""
+            if rel:
+                hit, media = _from_live(rel)
+                if hit is not None:
+                    return hit, media or media_base_for_quest(path)
+        doc = load_document(path)
+        if not doc:
+            return None, ""
+        hit = find_block_by_id(doc.blocks, ref_block_id)
+        return hit, media_base_for_quest(path)
+
+    # Last resort: search every open live doc for the block id.
+    if ref_block_id:
+        for live_key, live_doc in live.items():
+            hit = find_block_by_id(live_doc.blocks, ref_block_id)
+            if hit is not None:
+                media = ""
+                try:
+                    p = Path(str(live_key))
+                    if p.is_file():
+                        media = media_base_for_quest(p)
+                except OSError:
+                    pass
+                return hit, media
+    return None, ""
 
 
 def _absolutize_media(node, media_base: str) -> None:
@@ -276,9 +376,17 @@ def _absolutize_media(node, media_base: str) -> None:
             _absolutize_media(item, media_base)
 
 
-def enrich_mirrors(payload: dict, project_root: str | Path | None) -> dict:
+def enrich_mirrors(
+    payload: dict,
+    project_root: str | Path | None,
+    *,
+    live_docs: dict | None = None,
+) -> dict:
     """Attach resolved snapshots onto mirror blocks for the editor (not persisted)."""
-    if not project_root or not isinstance(payload, dict):
+    if not isinstance(payload, dict):
+        return payload
+    # Allow live-only resolve even without project root (open tabs).
+    if not project_root and not live_docs:
         return payload
 
     def walk(blocks):
@@ -286,19 +394,22 @@ def enrich_mirrors(payload: dict, project_root: str | Path | None) -> dict:
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "mirror":
+                had_resolved = block.get("resolved") is not None
                 src, media_base = resolve_mirror_block(
-                    project_root,
+                    project_root or "",
                     ref_doc=str(block.get("refDoc") or block.get("ref_doc") or ""),
                     ref_block_id=str(block.get("refBlockId") or block.get("ref_block_id") or ""),
+                    live_docs=live_docs,
                 )
                 if src is not None:
                     snap = src.to_dict()
-                    _absolutize_media(snap, media_base)
+                    if media_base:
+                        _absolutize_media(snap, media_base)
                     block["resolved"] = snap
                     block["resolvedMediaBase"] = media_base
                     if not block.get("refTitle") and not block.get("ref_title"):
                         block["refTitle"] = block_label(src)
-                else:
+                elif not had_resolved:
                     block["resolved"] = None
                     block["resolvedMediaBase"] = ""
             walk(block.get("children") or [])

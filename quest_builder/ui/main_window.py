@@ -11,10 +11,12 @@ from PySide6.QtCore import QEventLoop, QProcess, QSettings, QThread, Qt, QTimer,
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -37,7 +39,22 @@ from quest_builder.export_quest import (
     safe_folder_name,
 )
 from quest_builder.models import Document, make_block
+from quest_builder.npc_home import (
+    add_quest_to_npc,
+    ensure_npc_home,
+    has_npc_home,
+    is_npc_json,
+    list_project_npc_names,
+    load_npc_home,
+    looks_like_npc_home_document,
+    npc_dir_from_path,
+    package_quest_npc_dir,
+    resolve_npc_home_dir,
+    resolve_quest_path,
+    save_npc_home,
+)
 from quest_builder.project import (
+    _looks_like_npc_dir,
     read_project_marker,
     rel_doc_for,
     scan_project,
@@ -96,6 +113,35 @@ def default_google_drive_dir() -> str:
     return ""
 
 
+def drive_mirror_destination(
+    local_path: str | Path,
+    project_root: str | Path | None,
+    drive_root: str | Path,
+) -> Path:
+    """Map a local quest folder onto Google Drive, 1:1 from the project root name.
+
+    Example:
+      local   C:/…/Have_it_all Quests/foo/MyQuest
+      drive   G:/My Drive
+      →       G:/My Drive/Have_it_all Quests/foo/MyQuest
+    """
+    local = Path(local_path).resolve()
+    drive = Path(drive_root).resolve()
+    if not project_root:
+        return drive / local.name
+    project = Path(project_root).resolve()
+    project_name = project.name
+    if drive.name.casefold() == project_name.casefold():
+        drive_project = drive
+    else:
+        drive_project = drive / project_name
+    try:
+        rel = local.relative_to(project)
+    except ValueError:
+        return drive_project / local.name
+    return drive_project / rel
+
+
 def _copy_quest_folder(source: Path, destination: Path, progress=None) -> Path:
     """Mirror an already-assembled quest folder into another parent location."""
     destination = Path(destination)
@@ -143,46 +189,50 @@ class _ExportThread(QThread):
     def __init__(
         self,
         document: Document,
-        parent_dirs: list[str],
+        local_parent: str,
         media_base: str = "",
+        drive_dest: str | None = None,
+        *,
+        destination: str | None = None,
     ) -> None:
         super().__init__()
         self.document = document
-        self.parent_dirs = [str(p).strip() for p in parent_dirs if str(p).strip()]
+        self.local_parent = str(local_parent or "").strip()
         self.media_base = media_base
+        self.drive_dest = str(drive_dest).strip() if drive_dest else ""
+        self.destination = str(destination).strip() if destination else ""
 
     def run(self) -> None:
         try:
-            if not self.parent_dirs:
+            if not self.local_parent and not self.destination:
                 raise OSError("Не вказано папки для збірки.")
-            # Deduplicate while keeping order. Caller puts the local (non-Drive)
-            # folder first so the heavy write avoids Google Drive file locks.
-            unique: list[str] = []
-            seen: set[str] = set()
-            for raw in self.parent_dirs:
-                key = str(Path(raw).resolve()).casefold()
-                if key in seen:
-                    continue
-                seen.add(key)
-                unique.append(str(Path(raw)))
             primary = assemble(
                 self.document,
-                Path(unique[0]),
+                Path(self.local_parent or self.destination),
                 self.progress.emit,
                 self.media_base,
+                destination=Path(self.destination) if self.destination else None,
             )
             paths = [str(primary)]
             warnings: list[str] = []
-            for parent in unique[1:]:
-                dest = Path(parent) / primary.name
+            if self.drive_dest:
+                dest = Path(self.drive_dest)
+                # Same folder as local → nothing extra to copy.
                 try:
-                    copied = _copy_quest_folder(primary, dest, self.progress.emit)
-                    paths.append(str(copied))
-                except OSError as exc:
-                    # Drive sync often locks media/previews — local copy already OK.
-                    warnings.append(str(exc))
-                    if self.progress is not None:
-                        self.progress.emit("Локально готово; Google Диск ще зайнятий синком…")
+                    same = dest.resolve() == primary.resolve()
+                except OSError:
+                    same = False
+                if not same:
+                    try:
+                        copied = _copy_quest_folder(primary, dest, self.progress.emit)
+                        paths.append(str(copied))
+                    except OSError as exc:
+                        # Drive sync often locks media/previews — local copy already OK.
+                        warnings.append(str(exc))
+                        if self.progress is not None:
+                            self.progress.emit(
+                                "Локально готово; Google Диск ще зайнятий синком…"
+                            )
             self.succeeded.emit({"paths": paths, "warnings": warnings})
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -193,13 +243,18 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._export_dir = ""
         self._export_drive_dir = ""
+        self._export_to_drive = True
         self._last_project_path = ""
         self.game_project_root = ""
+        self.locations_tree: list = []
+        self.locations_by_id: dict = {}
+        self._locations_mtime: float | None = None
         self._export: _ExportThread | None = None
         self._progress: QProgressDialog | None = None
         self._split_ready = False
         self._did_split = False
         self._title_focused = False
+        self._exit_confirmed = False
 
         self.thumbs = ThumbHub()
         self.header = AppHeader()
@@ -305,6 +360,7 @@ class MainWindow(QMainWindow):
         self.palette.assemble_requested.connect(self.assemble_quest)
         self.palette.delete_drop_requested.connect(self._delete_dropped_blocks)
         self.project_tree.open_quest.connect(self.open_path)
+        self.project_tree.create_quest.connect(self.create_quest_for_npc)
         self.browser1.message.connect(self.status)
         self.browser2.message.connect(self.status)
         self.workspace.active_changed.connect(self._on_active_changed)
@@ -325,6 +381,11 @@ class MainWindow(QMainWindow):
         self._restore()
         self.workspace.new_session(activate=True)
         self._refresh_chrome()
+
+        self._locations_timer = QTimer(self)
+        self._locations_timer.setInterval(2000)
+        self._locations_timer.timeout.connect(self._maybe_reload_locations)
+        self._locations_timer.start()
 
     @property
     def editor(self):
@@ -435,10 +496,20 @@ class MainWindow(QMainWindow):
             self._load_path(chosen, new_tab=True)
 
     def open_path(self, path: str) -> None:
-        """Open a quest.json (or folder containing it) without a file dialog."""
+        """Open NPC home (npc.json) or a quest.json without a file dialog."""
         target = Path(path)
         if target.is_dir():
+            # Prefer NPC home canvas when this is an NPC package.
+            if has_npc_home(target) or _looks_like_npc_dir(target) is not None:
+                try:
+                    npc_json = ensure_npc_home(target)
+                    self._load_path(str(npc_json.resolve()), new_tab=True)
+                    return
+                except OSError as exc:
+                    QMessageBox.critical(self, "NPC", str(exc))
+                    return
             candidates = (
+                target / "npc.json",
                 target / PAGE_DIR / "quest.json",
                 target / "quest.json",
                 target / f"{target.name}.quest.json",
@@ -448,12 +519,135 @@ class MainWindow(QMainWindow):
                     target = candidate
                     break
         if target.is_file():
-            self._load_path(str(target.resolve()), new_tab=True)
+            resolved = target.resolve()
+            if is_npc_json(resolved):
+                self._load_path(str(resolved), new_tab=True)
+                return
+            # Legacy package quest at NPC root/page → open home canvas instead.
+            pkg = package_quest_npc_dir(resolved)
+            if pkg is not None:
+                try:
+                    npc_json = ensure_npc_home(pkg)
+                    self._load_path(str(npc_json.resolve()), new_tab=True)
+                except OSError as exc:
+                    QMessageBox.critical(self, "NPC", str(exc))
+                return
+            self._load_path(str(resolved), new_tab=True)
+
+    def open_npc_quest(self, npc_folder: str, rel_path: str) -> None:
+        """Open a quest listed on the NPC home canvas."""
+        quest = resolve_quest_path(npc_folder, rel_path)
+        if quest is None or not quest.is_file():
+            QMessageBox.warning(self, "Квест", f"Не знайдено квест:\n{rel_path}")
+            return
+        self._load_path(str(quest.resolve()), new_tab=True)
+
+    def create_quest_for_npc(self, folder: str) -> None:
+        """Create a quest under NPC/quests/ and open it; ensure NPC home exists."""
+        npc_dir = Path(folder)
+        if not npc_dir.is_dir():
+            QMessageBox.warning(self, "Квест", f"Немає папки:\n{folder}")
+            return
+
+        owner_name = npc_dir.name
+        try:
+            ensure_npc_home(npc_dir)
+        except OSError as exc:
+            QMessageBox.critical(self, "Квест", str(exc))
+            return
+
+        name, ok = QInputDialog.getText(
+            self,
+            "Новий квест",
+            f"Назва нового квесту для «{owner_name}»:",
+        )
+        if not ok:
+            return
+        name = name.strip()
+        if not name or name in {".", ".."} or any(ch in name for ch in r'\/:*?"<>|'):
+            QMessageBox.warning(self, "Квест", "Таку назву не можна використати.")
+            return
+        if name.casefold() in {"media", "page", "quests"}:
+            QMessageBox.warning(self, "Квест", f"Назва «{name}» зарезервована.")
+            return
+
+        document = Document(
+            title=name,
+            blocks=[make_block("q_quest_template", owner=owner_name)],
+        )
+        try:
+            quest_path, _entry = add_quest_to_npc(npc_dir, name=name, document=document)
+            npc_json = ensure_npc_home(npc_dir)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Квест", f"Не вдалося створити квест:\n{exc}")
+            return
+
+        # Open/refresh NPC home so the new quest appears as an inline embed.
+        self._open_or_reload_npc_home(npc_json)
+        self.project_tree.refresh()
+        self.project_tree.highlight_quest(str(npc_json.resolve()))
+        self._point_browser_at_media(npc_dir / "media")
+        self.status(f"Створено квест: {name} · owner {owner_name}")
+
+    def _point_browser_at_media(self, media_dir: str | Path) -> None:
+        """Show the NPC media folder in the top-right file browser."""
+        target = Path(media_dir)
+        if not target.is_dir():
+            return
+        self.browser1.set_directory(str(target.resolve()), remember=False)
+
+    def _open_or_reload_npc_home(self, npc_json: str | Path) -> None:
+        """Open NPC home, or reload the document if that tab is already open."""
+        path = str(Path(npc_json).resolve())
+        try:
+            document, resolved = load_npc_home(Path(path).parent)
+            path = str(resolved.resolve())
+            media_base = str(resolved.parent.resolve())
+        except (OSError, TypeError, ValueError) as exc:
+            QMessageBox.critical(self, "Не відкрилося", str(exc))
+            return
+        remembered = self._read_scroll(path)
+        if remembered is not None:
+            document.scroll_y = remembered
+
+        existing = None
+        for session in self.workspace.sessions.values():
+            if session.project_path and str(session.project_path) == path:
+                existing = session
+                break
+        if existing is None:
+            self.workspace.open_in_new_session(path, document, media_base)
+            return
+
+        existing.media_base = media_base
+        existing.loading = True
+        try:
+            existing.editor.load_document(document, media_base)
+        finally:
+            existing.loading = False
+        existing.dirty = False
+        existing.undo.clear()
+        existing.redo.clear()
+        existing.coalesce_key = None
+        self.workspace.activate_session(existing.sid, pane=self.workspace._active_pane if self.workspace._split else 0)
+        self.workspace._refresh_tab(existing)
+        self.workspace.active_changed.emit()
 
     def _load_path(self, path: str, *, new_tab: bool = True) -> None:
+        target = Path(path)
+        media_base = ""
         try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            document = Document.from_dict(data)
+            if is_npc_json(target) or (
+                target.is_file()
+                and target.name.casefold() == "npc.json"
+            ):
+                document, npc_json = load_npc_home(target.parent)
+                path = str(npc_json.resolve())
+                media_base = str(npc_json.parent.resolve())
+            else:
+                data = json.loads(target.read_text(encoding="utf-8"))
+                document = Document.from_dict(data)
+                media_base = quest_media_base(path)
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             QMessageBox.critical(self, "Не відкрилося", str(exc))
             return
@@ -461,7 +655,6 @@ class MainWindow(QMainWindow):
         remembered = self._read_scroll(path)
         if remembered is not None:
             document.scroll_y = remembered
-        media_base = quest_media_base(path)
         if new_tab:
             session = self.workspace.open_in_new_session(path, document, media_base)
         else:
@@ -479,7 +672,30 @@ class MainWindow(QMainWindow):
             session.redo.clear()
             session.coalesce_key = None
         self._remember_project(path)
+        self._push_npc_names_to_session(session)
         QTimer.singleShot(0, lambda: self._mark_clean(session))
+
+    def _push_npc_names_to_session(self, session: QuestSession | None = None) -> None:
+        session = session or self.workspace.active_session()
+        if not session:
+            return
+        root = self.game_project_root or session.game_project_root or ""
+        names: list[str] = []
+        if root:
+            try:
+                names = list_project_npc_names(root)
+            except OSError:
+                names = []
+        # Exclude current NPC from «хто ще» suggestions when possible.
+        try:
+            current = npc_dir_from_path(session.project_path or session.media_base or "").name
+            names = [n for n in names if n.casefold() != current.casefold()]
+        except Exception:
+            pass
+        try:
+            session.editor.set_npc_names(names)
+        except Exception:
+            pass
 
     def _mark_clean(self, session: QuestSession) -> None:
         self.workspace.mark_clean(session)
@@ -504,17 +720,16 @@ class MainWindow(QMainWindow):
                 session.editor.set_game_project_root(self.game_project_root)
             except Exception:
                 pass
-            try:
-                session.editor._run("window.editorAPI.refreshMirrors && window.editorAPI.refreshMirrors()")
-            except Exception:
-                pass
+            # Do not refreshMirrors/render here — that rewrote the whole canvas
+            # on every tab switch. Mirrors are enriched when the quest loads.
+        self._push_npc_names_to_session(session)
         if session.project_path:
             self.project_tree.highlight_quest(session.project_path)
-            # Point media browsers at this NPC's folder when inside a project.
+            # Prefer the NPC media/ folder in the top-right explorer.
             media = Path(session.media_base or "")
             if media.is_dir():
                 media_dir = media / "media" if (media / "media").is_dir() else media
-                self.browser1.set_directory(str(media_dir), remember=False)
+                self._point_browser_at_media(media_dir)
 
     def open_game_project(self) -> None:
         start = self.game_project_root or self._last_project_path or default_dir()
@@ -535,6 +750,47 @@ class MainWindow(QMainWindow):
         self.game_project_root = str(Path(root).resolve())
         self.workspace.set_game_project_root(self.game_project_root)
         self.project_tree.set_project(self.game_project_root)
+        self._reload_locations()
+
+    def _reload_locations(self) -> None:
+        from quest_builder.locations import load_project_locations, locations_path
+
+        root = self.game_project_root or None
+        tree, by_id = load_project_locations(root)
+        self.locations_tree = tree
+        self.locations_by_id = by_id
+        mtime = None
+        if root:
+            path = locations_path(root)
+            try:
+                if path.is_file():
+                    mtime = path.stat().st_mtime
+            except OSError:
+                mtime = None
+        self._locations_mtime = mtime
+        self.workspace.push_locations(tree, by_id)
+        self._push_npc_names_to_session()
+
+    def _maybe_reload_locations(self) -> None:
+        """Hot-reload docs/locations.json when the project file changes on disk."""
+        root = self.game_project_root or ""
+        if not root:
+            if self._locations_mtime is not None or self.locations_tree or self.locations_by_id:
+                self._locations_mtime = None
+                self.locations_tree = []
+                self.locations_by_id = {}
+                self.workspace.push_locations([], {})
+            return
+        from quest_builder.locations import locations_path
+
+        path = locations_path(root)
+        try:
+            mtime = path.stat().st_mtime if path.is_file() else None
+        except OSError:
+            mtime = None
+        if mtime == self._locations_mtime:
+            return
+        self._reload_locations()
 
     def set_game_project(self, root: str) -> None:
         root = str(Path(root).resolve()) if root else ""
@@ -544,6 +800,7 @@ class MainWindow(QMainWindow):
         self.game_project_root = root
         self.workspace.set_game_project_root(root)
         self.project_tree.set_project(root or None)
+        self._reload_locations()
         if root:
             self.set_left_mode("tree")
             try:
@@ -551,7 +808,11 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
             index = scan_project(root)
-            self.status(f"Проєкт: {Path(root).name} · NPC: {len(index.npcs)}")
+            n_loc = len(self.locations_by_id)
+            self.status(
+                f"Проєкт: {Path(root).name} · NPC: {len(index.npcs)}"
+                + (f" · локацій: {n_loc}" if n_loc else "")
+            )
             marker = read_project_marker(root)
             last = str(marker.get("last_quest") or "")
             if last:
@@ -602,30 +863,97 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _owner_dir(self, session: QuestSession | None = None) -> Path | None:
+        """NPC/owner folder for the active (or given) quest, if known."""
+        session = session or self.workspace.active_session()
+        if not session:
+            return None
+        if session.media_base:
+            base = Path(session.media_base)
+            if base.is_dir():
+                return base.resolve()
+        if session.project_path:
+            try:
+                return Path(quest_media_base(session.project_path)).resolve()
+            except OSError:
+                pass
+        return None
+
+    def _owner_quest_json_path(self, session: QuestSession | None = None) -> str | None:
+        """Path to save target inside the owner folder (npc.json preferred for NPC home)."""
+        session = session or self.workspace.active_session()
+        owner = self._owner_dir(session)
+        if session and session.project_path:
+            pp = Path(session.project_path).resolve()
+            # Quests under NPC/quests/<id>/ stay as normal quest files.
+            if owner is not None:
+                try:
+                    pp.relative_to((owner / "quests").resolve())
+                    return str(pp)
+                except ValueError:
+                    pass
+            if is_npc_json(pp):
+                return str(pp)
+            # page/quest.json or root package quest while npc home exists → npc.json
+            if owner is not None and has_npc_home(owner):
+                return str((owner / "npc.json").resolve())
+            return str(pp)
+        if owner is not None and has_npc_home(owner):
+            return str((owner / "npc.json").resolve())
+        if owner is None:
+            return None
+        for candidate in (owner / PAGE_DIR / "quest.json", owner / "quest.json"):
+            if candidate.is_file():
+                return str(candidate.resolve())
+        return str((owner / "quest.json").resolve())
+
     def save_project(self) -> bool:
         session = self.workspace.active_session()
         if not session:
             return False
-        if not session.project_path:
-            return self.save_project_as()
-        return self._write_project(session, session.project_path)
+        # Always prefer the owner folder where the quest was created / opened.
+        path = self._owner_quest_json_path(session)
+        if path:
+            try:
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                QMessageBox.critical(self, "Не збережено", str(exc))
+                return False
+            return self._write_project(session, path)
+        return self.save_project_as()
 
     def save_project_as(self) -> bool:
         session = self.workspace.active_session()
         if not session:
             return False
         title = (session.editor.document().title or "").strip() or "квест"
-        start = str(Path(self._export_dir or default_dir()) / f"{safe_folder_name(title)}.quest.json")
+        # Prefer the bound NPC/owner folder so quests stay where they were created.
+        owner_path = self._owner_quest_json_path(session)
+        if owner_path:
+            start = owner_path
+        elif self.game_project_root:
+            cwd = getattr(self.project_tree, "_cwd", None)
+            folder = Path(cwd) if cwd else Path(self.game_project_root)
+            start = str(folder / "quest.json")
+        else:
+            start = str(
+                Path(self._export_dir or default_dir())
+                / f"{safe_folder_name(title)}.quest.json"
+            )
         chosen, _selected = QFileDialog.getSaveFileName(
             self,
             "Зберегти квест",
             start,
-            "Квест (*.quest.json)",
+            "Квест (quest.json *.quest.json);;Усі файли (*.*)",
         )
         if not chosen:
             return False
-        if not chosen.endswith(".quest.json"):
-            chosen += ".quest.json"
+        name = Path(chosen).name.casefold()
+        if name not in {"quest.json", "quest.quest.json"} and not name.endswith(".quest.json"):
+            # Loose save outside a project package.
+            chosen = str(Path(chosen).with_suffix("")) + ".quest.json"
+            if chosen.casefold().endswith(".quest.quest.json"):
+                chosen = chosen[: -len(".quest.json")] + ".quest.json"
         return self._write_project(session, chosen)
 
     def _write_project(self, session: QuestSession, path: str) -> bool:
@@ -633,36 +961,69 @@ class MainWindow(QMainWindow):
         result = {"ok": False}
 
         def _finish(document: Document) -> None:
-            project_dir = Path(path).resolve().parent
             try:
-                # Keep dropdown open/closed state as in the editor (do not collapse on save).
-                bundled = bundle_project_media(document, project_dir, session.media_base)
-                payload = strip_resolved(document.to_dict())
-                text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-                Path(path).write_text(text, encoding="utf-8")
-                if self.game_project_root:
-                    try:
-                        write_project_marker(
-                            self.game_project_root,
-                            last_quest=rel_doc_for(path, self.game_project_root),
-                        )
-                    except OSError:
-                        pass
-            except OSError as exc:
+                reload_editor = True
+                # NPC home canvas (Картка+Розклад) must always split into npc.json —
+                # never dump the whole home into page/quest.json.
+                home_doc = looks_like_npc_home_document(document)
+                npc_dir = resolve_npc_home_dir(path, media_base=session.media_base or "")
+                if npc_dir is None and home_doc:
+                    npc_dir = self._owner_dir(session)
+                if home_doc or is_npc_json(path) or (
+                    npc_dir is not None and has_npc_home(npc_dir) and home_doc
+                ):
+                    if npc_dir is None:
+                        npc_dir = Path(path).resolve().parent
+                        if npc_dir.name.casefold() == "page":
+                            npc_dir = npc_dir.parent
+                    bundled = 0
+                    save_npc_home(
+                        npc_dir,
+                        document,
+                        media_base=session.media_base or str(npc_dir),
+                    )
+                    path_out = str((npc_dir / "npc.json").resolve())
+                    media_base = str(npc_dir.resolve())
+                    # Keep the live canvas; pin session back to npc.json.
+                    reload_editor = False
+                else:
+                    media_base = quest_media_base(path)
+                    project_dir = Path(media_base)
+                    project_dir.mkdir(parents=True, exist_ok=True)
+                    (project_dir / "media").mkdir(parents=True, exist_ok=True)
+                    # Keep dropdown open/closed state as in the editor (do not collapse on save).
+                    bundled = bundle_project_media(document, project_dir, session.media_base)
+                    Path(path).parent.mkdir(parents=True, exist_ok=True)
+                    payload = strip_resolved(document.to_dict())
+                    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+                    Path(path).write_text(text, encoding="utf-8")
+                    path_out = path
+            except (OSError, ValueError) as exc:
                 QMessageBox.critical(self, "Не збережено", str(exc))
                 loop.quit()
                 return
-            session.project_path = path
-            session.media_base = str(project_dir)
-            session.loading = True
-            try:
-                session.editor.load_document(document, session.media_base)
-            finally:
-                session.loading = False
+            if self.game_project_root:
+                try:
+                    write_project_marker(
+                        self.game_project_root,
+                        last_quest=rel_doc_for(path_out, self.game_project_root),
+                    )
+                except OSError:
+                    pass
+            session.project_path = path_out
+            session.media_base = media_base
+            if reload_editor:
+                session.loading = True
+                try:
+                    session.editor.load_document(document, session.media_base)
+                finally:
+                    session.loading = False
             self.workspace.mark_clean(session)
             note = f" · медіа: {bundled}" if bundled else ""
-            self._remember_project(path)
-            self.status(f"Збережено: {path}{note}")
+            self._remember_project(path_out)
+            self._point_browser_at_media(Path(media_base) / "media")
+            self._push_npc_names_to_session(session)
+            self.status(f"Збережено: {path_out}{note}")
             result["ok"] = True
             loop.quit()
 
@@ -679,23 +1040,55 @@ class MainWindow(QMainWindow):
         asked = self._ask_assemble_target(session.editor.document().title)
         if asked is None:
             return
-        title, drive_dir, local_dir = asked
-        self._export_drive_dir = drive_dir
+        title, local_dir, to_drive, drive_dir = asked
         self._export_dir = local_dir
-        folder_name = safe_folder_name(title)
-        # Local first (stable write), Google Drive second (may be locked by sync).
-        parents = [local_dir, drive_dir]
-        existing = [
-            Path(parent) / folder_name
-            for parent in parents
-            if (Path(parent) / folder_name).exists()
-            and any((Path(parent) / folder_name).iterdir())
-        ]
+        self._export_to_drive = to_drive
+        if to_drive:
+            self._export_drive_dir = drive_dir
+
+        owner = self._owner_dir(session)
+        local_path = Path(local_dir)
+        # If the chosen folder is the NPC/owner folder — assemble into it directly.
+        into_owner = False
+        if owner is not None:
+            try:
+                into_owner = local_path.resolve() == owner.resolve()
+            except OSError:
+                into_owner = False
+        if into_owner:
+            local_dest = owner
+            assemble_destination = str(owner)
+            assemble_parent = str(owner.parent)
+        else:
+            folder_name = safe_folder_name(title)
+            local_dest = local_path / folder_name
+            assemble_destination = None
+            assemble_parent = local_dir
+
+        drive_dest: Path | None = None
+        if to_drive:
+            drive_dest = drive_mirror_destination(
+                local_dest,
+                self.game_project_root or None,
+                drive_dir,
+            )
+        existing = []
+        for dest in (local_dest, drive_dest):
+            if dest is None:
+                continue
+            try:
+                if dest.exists() and any(dest.iterdir()):
+                    existing.append(dest)
+            except OSError:
+                continue
         # Unique by resolved path so the same folder isn't listed twice.
         seen_dest: set[str] = set()
         unique_existing: list[Path] = []
         for dest in existing:
-            key = str(dest.resolve()).casefold()
+            try:
+                key = str(dest.resolve()).casefold()
+            except OSError:
+                key = str(dest).casefold()
             if key in seen_dest:
                 continue
             seen_dest.add(key)
@@ -719,6 +1112,8 @@ class MainWindow(QMainWindow):
                 return
 
         media_base = session.media_base
+        if not media_base and owner is not None:
+            media_base = str(owner)
         project_parent = str(Path(session.project_path).resolve().parent) if session.project_path else ""
         if not media_base and project_parent:
             media_base = project_parent
@@ -738,7 +1133,13 @@ class MainWindow(QMainWindow):
             dialog.setMinimumDuration(0)
             dialog.show()
             self._progress = dialog
-            self._export = _ExportThread(export_doc, parents, media_base)
+            self._export = _ExportThread(
+                export_doc,
+                assemble_parent,
+                media_base,
+                str(drive_dest) if drive_dest is not None else None,
+                destination=assemble_destination,
+            )
             self._export.progress.connect(dialog.setLabelText)
             self._export.succeeded.connect(self._export_ok)
             self._export.failed.connect(self._export_fail)
@@ -746,7 +1147,10 @@ class MainWindow(QMainWindow):
 
         session.editor.fetch_document(_start)
 
-    def _ask_assemble_target(self, current_title: str = "") -> tuple[str, str, str] | None:
+    def _ask_assemble_target(
+        self, current_title: str = ""
+    ) -> tuple[str, str, bool, str] | None:
+        """Return (title, local_dir, to_drive, drive_dir) or None if cancelled."""
         session = self.workspace.active_session()
         fallback = session.editor.document().title if session else ""
         dialog = QDialog(self)
@@ -754,10 +1158,56 @@ class MainWindow(QMainWindow):
         dialog.setMinimumWidth(520)
         name = QLineEdit((current_title or fallback or "").strip())
         name.setPlaceholderText("Назва квесту")
+        owner = self._owner_dir(session)
+        default_local = str(owner) if owner is not None else (self._export_dir or default_dir())
+        local = QLineEdit(default_local)
+        local.setPlaceholderText("Папка owner / локальна папка для збірки")
+        to_drive = QCheckBox("Зберігати на Google Диск")
+        to_drive.setChecked(bool(self._export_to_drive))
+        to_drive.setStyleSheet(
+            """
+            QCheckBox {
+                spacing: 8px;
+                font-weight: 700;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 2px solid #5a5d66;
+                background: #2a2b30;
+            }
+            QCheckBox::indicator:checked {
+                border: 2px solid #00ff55;
+                background: #00ff55;
+            }
+            QCheckBox:checked {
+                color: #00ff55;
+            }
+            """
+        )
         drive = QLineEdit(self._export_drive_dir or default_google_drive_dir())
-        drive.setPlaceholderText("Папка Google Диск (локальна синхронізація)")
-        local = QLineEdit(self._export_dir or default_dir())
-        local.setPlaceholderText("Твоя друга папка")
+        drive.setPlaceholderText("Корінь Google Диск (My Drive)")
+        drive_browse = QPushButton("Обрати…")
+        local_browse = QPushButton("Обрати…")
+        drive_row_w = QWidget()
+        drive_row = QHBoxLayout(drive_row_w)
+        drive_row.setContentsMargins(0, 0, 0, 0)
+        drive_row.setSpacing(6)
+        drive_row.addWidget(drive, 1)
+        drive_row.addWidget(drive_browse)
+        drive_label = QLabel("Google Диск (корінь My Drive)")
+        project_name = Path(self.game_project_root).name if self.game_project_root else ""
+        mirror_hint = QLabel(
+            (
+                f"На Диску шлях повторить проєкт від папки «{project_name}» "
+                "(ті самі вкладені папки, що локально)."
+                if project_name
+                else "Відкрий проєкт — тоді на Диску з’явиться така сама структура від кореня проєкту."
+            )
+        )
+        mirror_hint.setWordWrap(True)
+        mirror_hint.setObjectName("hintLabel")
 
         def pick_into(target: QLineEdit, title: str) -> None:
             start = target.text().strip() or default_dir()
@@ -765,20 +1215,21 @@ class MainWindow(QMainWindow):
             if chosen:
                 target.setText(chosen)
 
-        drive_browse = QPushButton("Обрати…")
-        drive_browse.clicked.connect(
-            lambda: pick_into(drive, "Папка Google Диск")
-        )
-        local_browse = QPushButton("Обрати…")
-        local_browse.clicked.connect(
-            lambda: pick_into(local, "Друга папка для квесту")
-        )
-        drive_row = QHBoxLayout()
-        drive_row.addWidget(drive, 1)
-        drive_row.addWidget(drive_browse)
+        drive_browse.clicked.connect(lambda: pick_into(drive, "Папка Google Диск"))
+        local_browse.clicked.connect(lambda: pick_into(local, "Локальна папка для квесту"))
         local_row = QHBoxLayout()
         local_row.addWidget(local, 1)
         local_row.addWidget(local_browse)
+
+        def sync_drive_widgets() -> None:
+            on = to_drive.isChecked()
+            drive_label.setEnabled(on)
+            drive_row_w.setEnabled(on)
+            mirror_hint.setEnabled(on)
+
+        to_drive.toggled.connect(lambda _checked: sync_drive_widgets())
+        sync_drive_widgets()
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -791,20 +1242,21 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(dialog, "Назва квесту", "Вкажіть назву квесту.")
                 name.setFocus()
                 return
-            drive_dir = drive.text().strip()
             local_dir = local.text().strip()
-            if not drive_dir or not Path(drive_dir).is_dir():
-                QMessageBox.warning(
-                    dialog,
-                    "Google Диск",
-                    "Оберіть існуючу папку Google Диск (локальний Drive for desktop).",
-                )
-                drive.setFocus()
-                return
             if not local_dir or not Path(local_dir).is_dir():
-                QMessageBox.warning(dialog, "Папка", "Оберіть другу папку, куди зберегти квест.")
+                QMessageBox.warning(dialog, "Папка", "Оберіть локальну папку, куди зберегти квест.")
                 local.setFocus()
                 return
+            if to_drive.isChecked():
+                drive_dir = drive.text().strip()
+                if not drive_dir or not Path(drive_dir).is_dir():
+                    QMessageBox.warning(
+                        dialog,
+                        "Google Диск",
+                        "Оберіть існуючу папку Google Диск (локальний Drive for desktop).",
+                    )
+                    drive.setFocus()
+                    return
             dialog.accept()
 
         buttons.accepted.connect(accept)
@@ -814,14 +1266,16 @@ class MainWindow(QMainWindow):
         form.setSpacing(8)
         form.addWidget(QLabel("Назва квесту"))
         form.addWidget(name)
-        form.addWidget(QLabel("Google Диск"))
-        form.addLayout(drive_row)
-        form.addWidget(QLabel("Твоя папка"))
+        form.addWidget(QLabel("Локальна папка"))
         form.addLayout(local_row)
+        form.addWidget(to_drive)
+        form.addWidget(drive_label)
+        form.addWidget(drive_row_w)
+        form.addWidget(mirror_hint)
         hint = QLabel(
-            "Спочатку збираю в твою папку, потім копіюю на Google Диск. "
-            "Якщо Drive якраз синкає файли — локальна збірка все одно збережеться; "
-            "копію на Диск можна повторити пізніше."
+            "Спочатку збираю локально. Якщо увімкнено Google Диск — копіюю туди "
+            "з тим самим шляхом від назви кореня проєкту. "
+            "Якщо Диск синкає файли, локальна збірка все одно залишиться."
         )
         hint.setWordWrap(True)
         hint.setObjectName("hintLabel")
@@ -831,7 +1285,12 @@ class MainWindow(QMainWindow):
         name.selectAll()
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
-        return name.text().strip(), drive.text().strip(), local.text().strip()
+        return (
+            name.text().strip(),
+            local.text().strip(),
+            to_drive.isChecked(),
+            drive.text().strip(),
+        )
 
     def _export_ok(self, payload) -> None:
         self._finish_export()
@@ -845,6 +1304,20 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Квест зібрано", "Квест зібрано.")
             return
         primary = path_list[0]
+        # Keep the open tab bound to the assembled quest inside the owner folder.
+        session = self.workspace.active_session()
+        if session:
+            assembled_json = Path(primary) / PAGE_DIR / "quest.json"
+            if not assembled_json.is_file():
+                assembled_json = Path(primary) / "quest.json"
+            if assembled_json.is_file():
+                session.project_path = str(assembled_json.resolve())
+                session.media_base = quest_media_base(session.project_path)
+                self._remember_project(session.project_path)
+                self.project_tree.highlight_quest(session.project_path)
+                media_dir = Path(session.media_base) / "media"
+                if media_dir.is_dir():
+                    self._point_browser_at_media(media_dir)
         box = QMessageBox(self)
         box.setWindowTitle("Квест зібрано")
         if warnings and len(path_list) == 1:
@@ -960,6 +1433,8 @@ class MainWindow(QMainWindow):
             return
         if not self._confirm_discard_all():
             return
+        # quit() triggers closeEvent — don't ask to save a second time.
+        self._exit_confirmed = True
         self.thumbs.shutdown()
         self._flush_scroll_settings()
         self._save_settings()
@@ -968,6 +1443,7 @@ class MainWindow(QMainWindow):
             args = ["-m", "quest_builder"]
         cwd = os.getcwd() or str(Path(sys.executable).resolve().parent)
         if not QProcess.startDetached(sys.executable, args, cwd):
+            self._exit_confirmed = False
             QMessageBox.warning(self, "Перезапуск", "Не вдалося запустити Quest Builder знову.")
             return
         QApplication.instance().quit()
@@ -977,9 +1453,11 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Збірка ще йде", "Дочекайтеся, поки квест збереться в папку.")
             event.ignore()
             return
-        if not self._confirm_discard_all():
-            event.ignore()
-            return
+        if not self._exit_confirmed:
+            if not self._confirm_discard_all():
+                event.ignore()
+                return
+            self._exit_confirmed = True
         self.thumbs.shutdown()
         self._flush_scroll_settings()
         self._save_settings()
@@ -1010,6 +1488,16 @@ class MainWindow(QMainWindow):
         self._export_dir = str(export_dir)
         drive_dir = settings.value("exportDriveDir") or ""
         self._export_drive_dir = str(drive_dir) or default_google_drive_dir()
+        raw_to_drive = settings.value("exportToDrive")
+        if raw_to_drive is None or raw_to_drive == "":
+            self._export_to_drive = True
+        else:
+            self._export_to_drive = str(raw_to_drive).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
         self.browser1.set_directory(str(settings.value("dir1") or default_dir()), remember=False)
         self._last_project_path = str(settings.value("lastProject") or "")
         self.browser1.set_directory(str(settings.value("dir1") or default_dir()), remember=False)
@@ -1105,6 +1593,7 @@ class MainWindow(QMainWindow):
         settings.setValue("right", self.right_split.saveState())
         settings.setValue("exportDir", self._export_dir)
         settings.setValue("exportDriveDir", self._export_drive_dir)
+        settings.setValue("exportToDrive", "true" if self._export_to_drive else "false")
         settings.setValue("lastProject", self._last_project_path or "")
         settings.setValue("gameProjectRoot", self.game_project_root or "")
         settings.setValue(

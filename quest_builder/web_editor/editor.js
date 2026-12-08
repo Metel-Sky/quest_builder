@@ -123,6 +123,8 @@
   /** @type {{version:number,title:string,blocks:any[],scroll_y?:number}} */
   let doc = { version: 1, title: "", blocks: [] };
   let mediaBase = "";
+  /** NPC folder name for this quest file (page header «Owner …»). */
+  let pageOwnerNpc = "";
   /** @type {string[]} */
   let selectedIds = [];
   let anchorId = null;
@@ -137,7 +139,106 @@
 
   const rootEl = () => document.getElementById("root");
   const titleEl = () => document.getElementById("quest-title");
+  const ownerEl = () => document.getElementById("quest-owner");
   const railsEl = () => document.getElementById("drop-rails");
+
+  function setOwnerLabel(npcName) {
+    const el = ownerEl();
+    const name = String(npcName || "").trim();
+    pageOwnerNpc = name;
+    if (!el) return;
+    if (!name) {
+      el.textContent = "";
+      el.hidden = true;
+      el.removeAttribute("title");
+      return;
+    }
+    el.textContent = `Owner ${name}`;
+    el.title = `Owner ${name}`;
+    el.hidden = false;
+  }
+
+  function refreshOwnerFromContext() {
+    if (!bridge || typeof bridge.getQuestContext !== "function") {
+      setOwnerLabel("");
+      return;
+    }
+    try {
+      const raw = bridge.getQuestContext();
+      const ctx = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
+      setOwnerLabel(ctx && ctx.npc ? ctx.npc : "");
+    } catch (_err) {
+      setOwnerLabel("");
+    }
+  }
+
+  function currentPageOwner() {
+    if (pageOwnerNpc) return pageOwnerNpc;
+    if (!bridge || typeof bridge.getQuestContext !== "function") return "";
+    try {
+      const raw = bridge.getQuestContext();
+      const ctx = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
+      const name = String((ctx && ctx.npc) || "").trim();
+      if (name) pageOwnerNpc = name;
+      return name;
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  /** Fill empty owner: rows and generic Owner stats labels from this quest file. */
+  function applyPageOwnerToDom(root, block) {
+    const name = currentPageOwner();
+    if (!name || !root) return false;
+    let changed = false;
+
+    root.querySelectorAll(".qb-stat-bag-label").forEach((lab) => {
+      const text = String(lab.textContent || "").trim();
+      if (!text || !/^owner$/i.test(text)) return;
+      lab.innerHTML = `<b>${escapeHtmlText(name)}</b>`;
+      changed = true;
+    });
+
+    const plain = String(root.innerText || "")
+      .replace(/\u00a0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (/^owner:\s*$/i.test(plain)) {
+      const bold = [...root.querySelectorAll("b, strong")].find((node) =>
+        /^owner:\s*$/i.test(String(node.textContent || "").trim())
+      );
+      if (bold) {
+        let next = bold.nextSibling;
+        while (next && next.nodeType === Node.TEXT_NODE && !String(next.nodeValue || "").trim()) {
+          const empty = next;
+          next = next.nextSibling;
+          empty.remove();
+        }
+        if (!next || next.nodeType === Node.TEXT_NODE) {
+          if (next && next.nodeType === Node.TEXT_NODE) {
+            next.nodeValue = ` ${name}`;
+          } else {
+            bold.after(document.createTextNode(` ${name}`));
+          }
+          changed = true;
+        }
+      }
+    }
+
+    if (changed && block) {
+      block.markdown = root.innerHTML;
+    }
+    return changed;
+  }
+
+  function reapplyPageOwnerEverywhere() {
+    document.querySelectorAll(".text, .note").forEach((el) => {
+      const wrap = el.closest(".block");
+      const id = wrap && wrap.dataset ? wrap.dataset.id : "";
+      const hit = id ? findBlock(doc.blocks, id) : null;
+      applyPageOwnerToDom(el, hit ? hit.block : null);
+    });
+  }
 
   function uid() {
     return Math.random().toString(16).slice(2, 14);
@@ -365,10 +466,39 @@
   function notifyWidgetEdit(host) {
     const edit = host.closest(".text, .note, .dd-title");
     if (edit) edit.dispatchEvent(new Event("input", { bubbles: true }));
+    // Schedule table «Локація» cells are outside .text — notify them too.
+    const tableCell = host.closest("td.qb-table-loc");
+    if (tableCell) {
+      tableCell.dispatchEvent(new CustomEvent("qb-place-changed", { bubbles: true }));
+    }
   }
 
   function whenRowOf(host) {
     return host.closest(".qb-when-row") || host.parentElement;
+  }
+
+  function periodButtonLabel(value) {
+    if (value === "weekdays") return "будні";
+    if (value === "weekends") return "вихідні";
+    if (value === "all_week") return "весь тиждень";
+    return "будні / вихідні";
+  }
+
+  function periodDayIds(value) {
+    if (value === "weekdays") return new Set(["mon", "tue", "wed", "thu", "fri"]);
+    if (value === "weekends") return new Set(["sat", "sun"]);
+    if (value === "all_week") return new Set(QB_DAYS.map((d) => d.id));
+    return new Set();
+  }
+
+  /** Light day chips that match будні / вихідні / весь тиждень (visual only). */
+  function applyPeriodDayHighlight(row) {
+    if (!row) return;
+    const period = row.querySelector(".qb-period");
+    const lit = periodDayIds(period ? period.dataset.value || "" : "");
+    row.querySelectorAll(".qb-days .qb-day-chip").forEach((chip) => {
+      chip.classList.toggle("is-period", lit.has(chip.dataset.day));
+    });
   }
 
   function clearPeriodInRow(row) {
@@ -377,10 +507,11 @@
       period.dataset.value = "";
       const btn = period.querySelector(".qb-period-btn");
       if (btn) {
-        btn.textContent = "будні / вихідні";
+        btn.textContent = periodButtonLabel("");
         btn.classList.remove("is-set");
       }
     });
+    applyPeriodDayHighlight(row);
   }
 
   function clearDaysInRow(row) {
@@ -416,10 +547,12 @@
         writeSelectedDays(host, set);
         btn.classList.toggle("is-on", set.has(day.id));
         if (set.size) clearPeriodInRow(whenRowOf(host));
+        else applyPeriodDayHighlight(whenRowOf(host));
         notifyWidgetEdit(host);
       });
       host.appendChild(btn);
     });
+    applyPeriodDayHighlight(whenRowOf(host));
   }
 
   function closePeriodPopups(except) {
@@ -439,9 +572,7 @@
     btn.className = "qb-period-btn";
     const syncLabel = () => {
       const value = host.dataset.value || "";
-      if (value === "weekdays") btn.textContent = "будні";
-      else if (value === "weekends") btn.textContent = "вихідні";
-      else btn.textContent = "будні / вихідні";
+      btn.textContent = periodButtonLabel(value);
       btn.classList.toggle("is-set", Boolean(value));
     };
     syncLabel();
@@ -460,6 +591,7 @@
       [
         { id: "weekdays", label: "будні" },
         { id: "weekends", label: "вихідні" },
+        { id: "all_week", label: "весь тиждень" },
       ].forEach((opt) => {
         const choice = document.createElement("button");
         choice.type = "button";
@@ -470,12 +602,14 @@
         choice.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
+          const row = whenRowOf(host);
           if (host.dataset.value === opt.id) host.dataset.value = "";
           else {
             host.dataset.value = opt.id;
-            clearDaysInRow(whenRowOf(host));
+            clearDaysInRow(row);
           }
           syncLabel();
+          applyPeriodDayHighlight(row);
           pop.remove();
           notifyWidgetEdit(host);
         });
@@ -485,6 +619,76 @@
     });
     host.innerHTML = "";
     host.appendChild(btn);
+  }
+
+  const CLOCK_HOURS = Array.from({ length: 25 }, (_, i) => String(i).padStart(2, "0"));
+  const CLOCK_MINUTES = Array.from({ length: 12 }, (_, i) => String(i * 5).padStart(2, "0"));
+
+  /** DOMStringMap only accepts camelCase keys (data-from-h → dataset.fromH). */
+  function clockDatasetValue(host, camelKey) {
+    const raw = String(host.dataset[camelKey] || "").replace(/\D/g, "");
+    if (!raw) return "";
+    if ((camelKey === "fromH" || camelKey === "toH") && Number(raw) === 24) return "24";
+    return raw.padStart(2, "0").slice(-2);
+  }
+
+  function hydrateClockRange(host) {
+    if (!host || host.dataset.wired === "1") return;
+    host.dataset.wired = "1";
+    host.contentEditable = "false";
+    host.classList.add("qb-clock-range");
+    host.addEventListener("mousedown", (ev) => ev.stopPropagation());
+
+    // Default empty cells to 00 (camelCase only — dashed keys throw in Chromium).
+    ["fromH", "fromM", "toH", "toM"].forEach((key) => {
+      if (!String(host.dataset[key] || "").trim()) host.dataset[key] = "00";
+    });
+
+    const makeSelect = (part, camelKey, options) => {
+      const sel = document.createElement("select");
+      sel.className = "qb-clock-cell is-set";
+      sel.dataset.part = part;
+      options.forEach((opt) => {
+        const node = document.createElement("option");
+        node.value = opt;
+        node.textContent = opt;
+        sel.appendChild(node);
+      });
+      const cur = clockDatasetValue(host, camelKey) || "00";
+      sel.value = [...sel.options].some((o) => o.value === cur) ? cur : "00";
+      host.dataset[camelKey] = sel.value;
+      sel.addEventListener("mousedown", (e) => e.stopPropagation());
+      sel.addEventListener("click", (e) => e.stopPropagation());
+      sel.addEventListener("change", () => {
+        host.dataset[camelKey] = sel.value || "00";
+        if (!sel.value) {
+          sel.value = "00";
+          host.dataset[camelKey] = "00";
+        }
+        sel.classList.add("is-set");
+        if ((camelKey === "fromH" || camelKey === "toH") && sel.value === "24") {
+          const minKey = camelKey === "fromH" ? "fromM" : "toM";
+          host.dataset[minKey] = "00";
+          const minSel = host.querySelector(`select[data-part='${minKey}']`);
+          if (minSel) {
+            minSel.value = "00";
+            minSel.classList.add("is-set");
+          }
+        }
+        notifyWidgetEdit(host);
+      });
+      return sel;
+    };
+
+    host.replaceChildren();
+    host.appendChild(document.createTextNode("з "));
+    host.appendChild(makeSelect("fromH", "fromH", CLOCK_HOURS));
+    host.appendChild(document.createTextNode(" : "));
+    host.appendChild(makeSelect("fromM", "fromM", CLOCK_MINUTES));
+    host.appendChild(document.createTextNode(" до "));
+    host.appendChild(makeSelect("toH", "toH", CLOCK_HOURS));
+    host.appendChild(document.createTextNode(" : "));
+    host.appendChild(makeSelect("toM", "toM", CLOCK_MINUTES));
   }
 
   function hydrateTime(host) {
@@ -946,7 +1150,10 @@
     add.className = "button-add stat-add";
     add.dataset.bag = bag;
     add.textContent = "+";
-    add.title = bag === "alex" ? "Додати стат для Alex" : "Додати стат для Owner";
+    add.title =
+      bag === "alex"
+        ? "Додати стат для Alex"
+        : `Додати стат для ${currentPageOwner() || "Owner"}`;
     add.contentEditable = "false";
     add.tabIndex = -1;
     add.addEventListener("mousedown", (ev) => {
@@ -1175,46 +1382,553 @@
     });
   }
 
+  let locationsTree = [];
+  let locationsById = {};
+
+  function setLocationsData(payload) {
+    const data = payload && typeof payload === "object" ? payload : {};
+    locationsTree = Array.isArray(data.tree) ? data.tree : [];
+    locationsById =
+      data.byId && typeof data.byId === "object" && !Array.isArray(data.byId) ? data.byId : {};
+    document.querySelectorAll(".qb-place-ctl").forEach((host) => {
+      const id = host.dataset.placeId || "";
+      if (!id) return;
+      const hit = locationsById[id];
+      if (hit && (hit.path || hit.label)) {
+        host.dataset.placeLabel = hit.path || hit.label || "";
+        syncPlaceDisplay(host);
+      }
+    });
+  }
+
+  function closePlacePopups(except) {
+    document.querySelectorAll(".qb-place-pop").forEach((pop) => {
+      if (except && pop === except) return;
+      pop.remove();
+    });
+  }
+
+  const TELEPORT_UP_ID = "up";
+  const TELEPORT_UP_LABEL = "на рівень вище";
+
+  function isTeleportPlaceHost(host) {
+    if (!host) return false;
+    if (String(host.dataset.placeKind || "").trim() === "teleport") return true;
+    const root = host.closest(".text, .note");
+    if (!root) return false;
+    const plain = (root.textContent || "").replace(/\s+/g, " ").trim();
+    return /^Телепорт\s*:/i.test(plain);
+  }
+
+  function placeDisplayLabel(host) {
+    const id = String(host.dataset.placeId || "").trim();
+    if (id === TELEPORT_UP_ID) return TELEPORT_UP_LABEL;
+    let label = String(host.dataset.placeLabel || "").trim();
+    if (!label && id && locationsById[id]) {
+      label = locationsById[id].path || locationsById[id].label || "";
+    }
+    if (!label) label = id;
+    return label;
+  }
+
+  function syncPlaceDisplay(host) {
+    const value = host.querySelector(".qb-place-value");
+    if (!value) return;
+    const text = placeDisplayLabel(host);
+    const empty = !String(host.dataset.placeId || "").trim();
+    value.textContent = text || "Не обрано";
+    value.classList.toggle("is-empty", empty);
+    value.title = String(host.dataset.placeId || "");
+  }
+
+  function filterLocationNodes(nodes, query) {
+    const q = String(query || "")
+      .trim()
+      .toLowerCase();
+    if (!q) return nodes || [];
+    const out = [];
+    (nodes || []).forEach((node) => {
+      const kids = filterLocationNodes(node.children || [], q);
+      const hay = `${node.label || ""} ${node.id || ""} ${node.path || ""}`.toLowerCase();
+      if (hay.includes(q) || kids.length) {
+        out.push({ ...node, children: kids, _forceOpen: true });
+      }
+    });
+    return out;
+  }
+
+  function buildPlaceTree(nodes, state, depth) {
+    const list = document.createElement("div");
+    list.className = "qb-place-tree";
+    (nodes || []).forEach((node) => {
+      const row = document.createElement("div");
+      row.className = "qb-place-row";
+      row.style.paddingLeft = `${8 + depth * 14}px`;
+      const hasKids = Array.isArray(node.children) && node.children.length > 0;
+      const canPick = !!(node.id && String(node.id).trim());
+      const nodeId = String(node.id || "").trim();
+
+      const twist = document.createElement("button");
+      twist.type = "button";
+      twist.className = "qb-place-twist";
+      twist.textContent = hasKids ? "▸" : "";
+      twist.disabled = !hasKids;
+      row.appendChild(twist);
+
+      const label = document.createElement("button");
+      label.type = "button";
+      label.className =
+        "qb-place-node" +
+        (canPick ? " is-pickable" : "") +
+        (canPick && nodeId === state.pendingId ? " is-selected" : "");
+      label.textContent = node.label || node.id || "—";
+      if (node.id) label.title = node.id;
+      else if (hasKids) label.title = "Відкрити";
+      if (canPick) label.dataset.placeId = nodeId;
+      row.appendChild(label);
+
+      list.appendChild(row);
+
+      let childWrap = null;
+      if (hasKids) {
+        childWrap = buildPlaceTree(node.children, state, depth + 1);
+        // Use a class — QWebEngine's flex styles override the [hidden] attribute.
+        const startOpen = !!node._forceOpen;
+        childWrap.classList.toggle("is-collapsed", !startOpen);
+        if (startOpen) twist.textContent = "▾";
+        list.appendChild(childWrap);
+        twist.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const willOpen = childWrap.classList.contains("is-collapsed");
+          childWrap.classList.toggle("is-collapsed", !willOpen);
+          twist.textContent = willOpen ? "▾" : "▸";
+        });
+      }
+
+      if (canPick) {
+        label.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          state.pendingId = nodeId;
+          state.pendingLabel = String(node.path || node.label || "").trim();
+          state.pop.querySelectorAll(".qb-place-node.is-selected").forEach((el) => {
+            el.classList.remove("is-selected");
+          });
+          label.classList.add("is-selected");
+          if (state.okBtn) state.okBtn.disabled = !state.pendingId;
+          if (state.preview) {
+            state.preview.textContent = state.pendingLabel || state.pendingId || "—";
+          }
+        });
+      } else if (hasKids) {
+        label.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          twist.click();
+        });
+      }
+    });
+    return list;
+  }
+
+  function openPlacePopup(host, anchor) {
+    closePlacePopups();
+    const pop = document.createElement("div");
+    pop.className = "qb-place-pop";
+    pop.contentEditable = "false";
+
+    const state = {
+      pop,
+      pendingId: String(host.dataset.placeId || "").trim(),
+      pendingLabel: String(host.dataset.placeLabel || placeDisplayLabel(host) || "").trim(),
+      okBtn: null,
+      preview: null,
+    };
+
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "qb-place-search";
+    search.placeholder = "Пошук локації…";
+    pop.appendChild(search);
+
+    const preview = document.createElement("div");
+    preview.className = "qb-place-preview";
+    preview.textContent = state.pendingLabel || state.pendingId || "Оберіть локацію в дереві";
+    state.preview = preview;
+    pop.appendChild(preview);
+
+    const body = document.createElement("div");
+    body.className = "qb-place-body";
+    pop.appendChild(body);
+
+    const footer = document.createElement("div");
+    footer.className = "qb-place-footer";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "qb-place-cancel";
+    cancelBtn.textContent = "Скасувати";
+    const okBtn = document.createElement("button");
+    okBtn.type = "button";
+    okBtn.className = "qb-place-ok";
+    okBtn.textContent = "OK";
+    okBtn.disabled = !state.pendingId;
+    state.okBtn = okBtn;
+    footer.appendChild(cancelBtn);
+    footer.appendChild(okBtn);
+    pop.appendChild(footer);
+
+    const isTeleport = isTeleportPlaceHost(host);
+    const rebuild = () => {
+      body.replaceChildren();
+      let nodes = locationsTree.slice();
+      if (isTeleport) {
+        nodes = [
+          {
+            id: TELEPORT_UP_ID,
+            label: TELEPORT_UP_LABEL,
+            path: TELEPORT_UP_LABEL,
+            children: [],
+          },
+          ...nodes,
+        ];
+      }
+      if (!nodes.length) {
+        const empty = document.createElement("div");
+        empty.className = "qb-place-hint";
+        empty.textContent = "Немає docs/locations.json у корені проєкту";
+        body.appendChild(empty);
+        return;
+      }
+      const filtered = filterLocationNodes(nodes, search.value);
+      if (!filtered.length) {
+        const empty = document.createElement("div");
+        empty.className = "qb-place-hint";
+        empty.textContent = "Нічого не знайдено";
+        body.appendChild(empty);
+        return;
+      }
+      body.appendChild(buildPlaceTree(filtered, state, 0));
+    };
+    rebuild();
+    search.addEventListener("input", rebuild);
+
+    cancelBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closePlacePopups();
+    });
+    okBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!state.pendingId) return;
+      host.dataset.placeId = state.pendingId;
+      host.dataset.placeLabel = state.pendingLabel || state.pendingId;
+      syncPlaceDisplay(host);
+      closePlacePopups();
+      notifyWidgetEdit(host);
+    });
+
+    document.body.appendChild(pop);
+    const rect = anchor.getBoundingClientRect();
+    const width = Math.min(380, Math.max(280, window.innerWidth - 24));
+    let left = rect.left;
+    if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - width - 8);
+    let top = rect.bottom + 6;
+    pop.style.width = `${width}px`;
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    requestAnimationFrame(() => {
+      const h = pop.getBoundingClientRect().height;
+      if (top + h > window.innerHeight - 8) {
+        pop.style.top = `${Math.max(8, rect.top - h - 6)}px`;
+      }
+    });
+    search.focus();
+
+    const onDoc = (ev) => {
+      if (pop.contains(ev.target) || host.contains(ev.target)) return;
+      closePlacePopups();
+      document.removeEventListener("mousedown", onDoc, true);
+    };
+    document.addEventListener("mousedown", onDoc, true);
+  }
+
+  function hydratePlace(host) {
+    if (!host || host.dataset.wired === "1") return;
+    host.dataset.wired = "1";
+    host.contentEditable = "false";
+    host.classList.add("qb-place-ctl");
+    if (isTeleportPlaceHost(host)) host.dataset.placeKind = "teleport";
+    let id = String(host.dataset.placeId || "").trim();
+    if (!id) id = String(host.textContent || "").trim();
+    if (id) host.dataset.placeId = id;
+    if (id === TELEPORT_UP_ID) {
+      host.dataset.placeLabel = TELEPORT_UP_LABEL;
+    } else if (!host.dataset.placeLabel && id && locationsById[id]) {
+      host.dataset.placeLabel = locationsById[id].path || locationsById[id].label || "";
+    }
+    host.replaceChildren();
+
+    const value = document.createElement("span");
+    value.className = "qb-place-value" + (id ? "" : " is-empty");
+    value.textContent = placeDisplayLabel(host) || "Не обрано";
+    value.title = id || "";
+    host.appendChild(value);
+
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "button-add qb-place-add";
+    add.textContent = "+";
+    add.title = "Обрати локацію";
+    add.addEventListener("mousedown", (ev) => ev.preventDefault());
+    add.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openPlacePopup(host, add);
+    });
+    host.appendChild(add);
+  }
+
+  let projectNpcNames = [];
+
+  function setNpcNamesData(names) {
+    projectNpcNames = Array.isArray(names)
+      ? names.map((n) => String(n || "").trim()).filter(Boolean)
+      : [];
+    document.querySelectorAll(".qb-npc-pick").forEach((host) => {
+      if (host.dataset.wired === "1") {
+        delete host.dataset.wired;
+        hydrateNpcPick(host);
+      }
+    });
+  }
+
+  function selectedNpcSet(host) {
+    return new Set(
+      String(host.dataset.selected || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+  }
+
+  function hydrateNpcPick(host) {
+    if (!host || host.dataset.wired === "1") return;
+    host.dataset.wired = "1";
+    host.contentEditable = "false";
+    host.classList.add("qb-npc-pick");
+    const selected = selectedNpcSet(host);
+    host.replaceChildren();
+
+    const wrap = document.createElement("span");
+    wrap.className = "qb-npc-pick-chips";
+    const names = projectNpcNames.length
+      ? projectNpcNames
+      : [...selected].sort((a, b) => a.localeCompare(b, "uk"));
+    if (!names.length) {
+      const empty = document.createElement("span");
+      empty.className = "qb-npc-pick-empty";
+      empty.textContent = "немає інших NPC у проєкті";
+      wrap.appendChild(empty);
+    } else {
+      names.forEach((name) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "qb-npc-chip" + (selected.has(name) ? " is-on" : "");
+        btn.textContent = name;
+        btn.dataset.npc = name;
+        btn.addEventListener("mousedown", (ev) => ev.preventDefault());
+        btn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const set = selectedNpcSet(host);
+          if (set.has(name)) set.delete(name);
+          else set.add(name);
+          host.dataset.selected = [...set].join(",");
+          btn.classList.toggle("is-on", set.has(name));
+          notifyWidgetEdit(host);
+        });
+        wrap.appendChild(btn);
+      });
+    }
+    host.appendChild(wrap);
+  }
+
+  function hydrateQuestLink(host) {
+    if (!host || host.dataset.wired === "1") return;
+    host.dataset.wired = "1";
+    host.contentEditable = "false";
+    host.classList.add("qb-quest-link");
+    const label = (host.textContent || "").trim() || host.dataset.questId || "Квест";
+    host.textContent = label;
+    host.title = host.dataset.questPath || "";
+    host.addEventListener("mousedown", (ev) => ev.preventDefault());
+    host.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rel = String(host.dataset.questPath || "").trim();
+      if (!rel || !bridge || typeof bridge.openNpcQuest !== "function") return;
+      bridge.openNpcQuest(rel);
+    });
+  }
+
+  function hydrateLaunchHours(host) {
+    if (!host || host.dataset.wired === "1") return;
+    host.dataset.wired = "1";
+    host.contentEditable = "false";
+    host.classList.add("qb-launch-hours");
+    host.addEventListener("mousedown", (ev) => ev.stopPropagation());
+
+    const digits = (raw, maxLen) => String(raw || "").replace(/\D/g, "").slice(0, maxLen);
+
+    const makeCell = (key, max, placeholder) => {
+      const field = document.createElement("input");
+      field.type = "text";
+      field.inputMode = "numeric";
+      field.maxLength = max;
+      field.className = "qb-launch-hours-cell";
+      field.autocomplete = "off";
+      field.spellcheck = false;
+      field.placeholder = placeholder;
+      field.value = digits(host.dataset[key], max);
+      field.title = key === "h" ? "Години" : "Хвилини";
+      field.addEventListener("mousedown", (e) => e.stopPropagation());
+      field.addEventListener("click", (e) => e.stopPropagation());
+      field.addEventListener("input", () => {
+        const raw = digits(field.value, max);
+        field.value = raw;
+        host.dataset[key] = raw;
+        field.classList.toggle("is-set", !!raw);
+        notifyWidgetEdit(host);
+        if (key === "h" && raw.length >= max) {
+          const mins = host.querySelector(".qb-launch-hours-cell[data-part='m']");
+          if (mins) {
+            mins.focus();
+            mins.select();
+          }
+        }
+      });
+      field.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          field.blur();
+          return;
+        }
+        if (e.key === ":" || e.key === ";") {
+          e.preventDefault();
+          if (key === "h") {
+            const mins = host.querySelector(".qb-launch-hours-cell[data-part='m']");
+            if (mins) {
+              mins.focus();
+              mins.select();
+            }
+          }
+          return;
+        }
+        if (e.key === "Backspace" && !field.value && key === "m") {
+          e.preventDefault();
+          const hours = host.querySelector(".qb-launch-hours-cell[data-part='h']");
+          if (hours) {
+            hours.focus();
+            hours.select();
+          }
+        }
+      });
+      field.addEventListener("blur", () => {
+        let raw = digits(field.value, max);
+        if (raw === "") {
+          host.dataset[key] = "";
+          field.classList.remove("is-set");
+          return;
+        }
+        let n = Number(raw);
+        if (!Number.isFinite(n)) n = 0;
+        if (key === "h") n = Math.max(0, Math.min(23, n));
+        else n = Math.max(0, Math.min(59, n));
+        raw = String(n).padStart(2, "0");
+        field.value = raw;
+        host.dataset[key] = raw;
+        field.classList.add("is-set");
+        notifyWidgetEdit(host);
+      });
+      field.dataset.part = key;
+      field.classList.toggle("is-set", !!field.value);
+      return field;
+    };
+
+    host.innerHTML = "";
+    const hours = makeCell("h", 2, "00");
+    const colon = document.createElement("span");
+    colon.className = "qb-launch-hours-colon";
+    colon.textContent = ":";
+    colon.setAttribute("aria-hidden", "true");
+    const mins = makeCell("m", 2, "00");
+    host.appendChild(hours);
+    host.appendChild(colon);
+    host.appendChild(mins);
+  }
+
   function hydrateWidgets(root) {
     if (!root) return;
     root.querySelectorAll(".qb-days").forEach(hydrateDays);
     root.querySelectorAll(".qb-period").forEach(hydratePeriod);
+    root.querySelectorAll(".qb-when-row").forEach(applyPeriodDayHighlight);
+    root.querySelectorAll(".qb-clock-range").forEach(hydrateClockRange);
     root.querySelectorAll(".qb-time-ctl").forEach(hydrateTime);
+    root.querySelectorAll(".qb-launch-hours").forEach(hydrateLaunchHours);
     root.querySelectorAll(".qb-stat-ctl").forEach(hydrateStat);
+    root.querySelectorAll(".qb-place-ctl").forEach(hydratePlace);
+    root.querySelectorAll(".qb-npc-pick").forEach(hydrateNpcPick);
+    root.querySelectorAll(".qb-quest-link").forEach(hydrateQuestLink);
     hydrateStatUnits(root);
     hydrateStatItemFields(root);
     ensureStatAdders(root);
   }
 
-  function freezeWidgets(root) {
+  /** Pull live control values into data-* before cloneNode (select/input values do not clone). */
+  function syncLiveWidgets(root) {
     if (!root) return;
-    root.querySelectorAll(".qb-period-pop").forEach((pop) => pop.remove());
-    root.querySelectorAll(".qb-stat-op-pop, .qb-stat-op-menu").forEach((pop) => pop.remove());
-    root.querySelectorAll(".qb-stat-op-wrap.is-open").forEach((el) => el.classList.remove("is-open"));
-    root.querySelectorAll(".qb-time-ribbon").forEach((pop) => pop.remove());
     root.querySelectorAll(".qb-days").forEach((host) => {
+      const row = whenRowOf(host);
+      const period = row && row.querySelector(".qb-period");
+      const periodVal = period ? String(period.dataset.value || "").trim() : "";
+      // Period highlight uses .is-period — do not fold those into data-selected.
+      if (periodVal) {
+        host.dataset.selected = "";
+        return;
+      }
       const on = [...host.querySelectorAll(".qb-day-chip.is-on")].map((b) => b.dataset.day);
       host.dataset.selected = on.join(",");
-      host.replaceChildren();
-      host.removeAttribute("data-wired");
     });
     root.querySelectorAll(".qb-period").forEach((host) => {
-      host.replaceChildren();
-      host.removeAttribute("data-wired");
+      if (host.dataset.value == null) host.dataset.value = "";
+    });
+    root.querySelectorAll(".qb-clock-range").forEach((host) => {
+      ["fromH", "fromM", "toH", "toM"].forEach((part) => {
+        const sel = host.querySelector(`select[data-part='${part}']`);
+        if (!sel) return;
+        const val = sel.value || "00";
+        host.dataset[part] = val;
+        // Persist selection into attributes so a clone keeps the chosen option.
+        [...sel.options].forEach((opt) => {
+          if (opt.value === val) opt.setAttribute("selected", "selected");
+          else opt.removeAttribute("selected");
+        });
+      });
     });
     root.querySelectorAll(".qb-time-ctl").forEach((host) => {
       const field = host.querySelector(".qb-time-btn");
-      if (field) {
-        const raw = String(field.value || "").replace(/\D/g, "").slice(0, 4);
-        if (raw) host.dataset.value = raw;
-        else if (!field.classList.contains("is-edit")) {
-          /* keep existing dataset or empty */
-        } else {
-          host.dataset.value = "";
-        }
-      }
-      host.replaceChildren();
-      host.removeAttribute("data-wired");
+      if (!field) return;
+      const raw = String(field.value || "").replace(/\D/g, "").slice(0, 4);
+      if (raw) host.dataset.value = raw;
+      else if (field.classList.contains("is-edit")) host.dataset.value = "";
+    });
+    root.querySelectorAll(".qb-launch-hours").forEach((host) => {
+      const hours = host.querySelector(".qb-launch-hours-cell[data-part='h']");
+      const mins = host.querySelector(".qb-launch-hours-cell[data-part='m']");
+      if (hours) host.dataset.h = String(hours.value || "").replace(/\D/g, "").slice(0, 2);
+      if (mins) host.dataset.m = String(mins.value || "").replace(/\D/g, "").slice(0, 2);
     });
     root.querySelectorAll(".qb-stat-ctl").forEach((host) => {
       const opBtn = host.querySelector(".qb-stat-op-btn");
@@ -1227,6 +1941,74 @@
       }
       if (num) host.dataset.a = num.value || "";
       if (itemText) host.dataset.item = (itemText.value || "").trim();
+      delete host.dataset.b;
+    });
+    root.querySelectorAll(".qb-place-ctl").forEach((host) => {
+      const id = String(host.dataset.placeId || "").trim();
+      const label = String(host.dataset.placeLabel || "").trim();
+      host.dataset.placeId = id;
+      if (label) host.dataset.placeLabel = label;
+    });
+    root.querySelectorAll(".qb-npc-pick").forEach((host) => {
+      const on = [...host.querySelectorAll(".qb-npc-chip.is-on")].map((b) => b.dataset.npc);
+      if (on.length) host.dataset.selected = on.join(",");
+      else if (host.dataset.selected == null) host.dataset.selected = "";
+    });
+  }
+
+  function freezeWidgets(root) {
+    if (!root) return;
+    // Trust data-* (synced on the live DOM before clone). Do not read cloned form controls.
+    root.querySelectorAll(".qb-period-pop").forEach((pop) => pop.remove());
+    root.querySelectorAll(".qb-place-pop").forEach((pop) => pop.remove());
+    root.querySelectorAll(".qb-stat-op-pop, .qb-stat-op-menu").forEach((pop) => pop.remove());
+    root.querySelectorAll(".qb-stat-op-wrap.is-open").forEach((el) => el.classList.remove("is-open"));
+    root.querySelectorAll(".qb-time-ribbon").forEach((pop) => pop.remove());
+    root.querySelectorAll(".qb-place-ctl").forEach((host) => {
+      const id = String(host.dataset.placeId || "").trim();
+      host.replaceChildren();
+      host.textContent = id;
+      host.removeAttribute("data-wired");
+    });
+    root.querySelectorAll(".qb-days").forEach((host) => {
+      host.replaceChildren();
+      host.removeAttribute("data-wired");
+    });
+    root.querySelectorAll(".qb-period").forEach((host) => {
+      const value = host.dataset.value || "";
+      host.replaceChildren();
+      host.removeAttribute("data-wired");
+      host.dataset.value = value;
+    });
+    root.querySelectorAll(".qb-clock-range").forEach((host) => {
+      ["fromH", "fromM", "toH", "toM"].forEach((part) => {
+        if (!String(host.dataset[part] || "").trim()) host.dataset[part] = "00";
+      });
+      host.replaceChildren();
+      host.removeAttribute("data-wired");
+    });
+    root.querySelectorAll(".qb-time-ctl").forEach((host) => {
+      host.replaceChildren();
+      host.removeAttribute("data-wired");
+    });
+    root.querySelectorAll(".qb-launch-hours").forEach((host) => {
+      host.replaceChildren();
+      host.removeAttribute("data-wired");
+    });
+    root.querySelectorAll(".qb-npc-pick").forEach((host) => {
+      host.replaceChildren();
+      host.removeAttribute("data-wired");
+    });
+    root.querySelectorAll(".qb-quest-link").forEach((host) => {
+      const label = (host.textContent || "").trim() || host.dataset.questId || "Квест";
+      host.replaceChildren();
+      host.textContent = label;
+      host.removeAttribute("data-wired");
+    });
+    root.querySelectorAll(".qb-stat-ctl").forEach((host) => {
+      if (!host.dataset.op && !host.classList.contains("qb-stat-item-ctl")) {
+        host.dataset.op = "+";
+      }
       delete host.dataset.b;
       host.replaceChildren();
       host.removeAttribute("data-wired");
@@ -1301,6 +2083,11 @@
       node.classList?.contains("qb-stat-values") ||
       node.classList?.contains("qb-time-ctl") ||
       node.classList?.contains("qb-time-unit") ||
+      node.classList?.contains("qb-clock-range") ||
+      node.classList?.contains("qb-clock-cell") ||
+      node.classList?.contains("qb-launch-hours") ||
+      node.classList?.contains("qb-launch-hours-cell") ||
+      node.classList?.contains("qb-launch-hours-colon") ||
       node.classList?.contains("button-add")
     ) {
       return;
@@ -1904,7 +2691,10 @@
   function isLockedStructureBlock(block) {
     if (!block || block.type !== "dropdown") return false;
     const title = String(block.title || "").replace(/\s+/g, " ").trim();
-    return /^(Дія\b|Кінець кроку\b)/i.test(title);
+    // Quest step chrome + fixed NPC home strips (Картка / Розклад|фічі / Квести / Івенти / item info).
+    return /^(Дія\b|Кінець кроку\b|Картка NPC\b|Розклад\b|Дрібні фічі світу Have It All\b|Квести\b|Івенти\b|item info\b)/i.test(
+      title
+    );
   }
 
   function selectionTouchesLockedChrome(el) {
@@ -2360,6 +3150,8 @@
 
   function serializeEditable(el) {
     if (!el) return "";
+    // Write live select/input values into data-* first — cloneNode loses them.
+    syncLiveWidgets(el);
     const cloneEl = el.cloneNode(true);
     // Keep .stat-add — freezeWidgets turns them into .qb-stat-add placeholders.
     cloneEl.querySelectorAll(".button-add:not(.stat-add)").forEach((node) => node.remove());
@@ -2383,7 +3175,12 @@
       html.includes("qb-days") ||
       html.includes("qb-period") ||
       html.includes("qb-stat-ctl") ||
-      html.includes("qb-time-ctl");
+      html.includes("qb-time-ctl") ||
+      html.includes("qb-clock-range") ||
+      html.includes("qb-launch-hours") ||
+      html.includes("qb-place-ctl") ||
+      html.includes("qb-npc-pick") ||
+      html.includes("qb-quest-link");
     if (
       !hasWidget &&
       !/<(?:p|span|b|i|u|br|a)\b/i.test(html) &&
@@ -2396,21 +3193,73 @@
     return html;
   }
 
+  function escapeAttr(value) {
+    return String(value || "")
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function escapeHtmlText(value) {
+    return String(value || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function migrateLocationMarkdown(md, kind) {
+    const isTeleport = kind === "teleport";
+    const tmp = document.createElement("div");
+    tmp.innerHTML = prepareHtml(md);
+    const plain = (tmp.textContent || "").replace(/\s+/g, " ").trim();
+    const match = isTeleport
+      ? plain.match(/^Телепорт:\s*(.*)$/i)
+      : plain.match(/^Місце:\s*(.*)$/i);
+    const value = match ? String(match[1] || "").trim() : "";
+    const hit = value && locationsById[value] ? locationsById[value] : null;
+    const label = hit ? hit.path || hit.label || "" : "";
+    const head = isTeleport
+      ? `<b>Телепорт:</b> `
+      : `<span style="color:${FG.yellow};"><b>Місце:</b></span> `;
+    const kindAttr = isTeleport ? ` data-place-kind="teleport"` : "";
+    const shown =
+      isTeleport && value === TELEPORT_UP_ID ? TELEPORT_UP_LABEL : label || value;
+    return (
+      `<p>${head}` +
+      `<span class="qb-place-ctl" contenteditable="false"${kindAttr} ` +
+      `data-place-id="${escapeAttr(value)}" data-place-label="${escapeAttr(shown)}">` +
+      `${escapeHtmlText(value)}</span></p>`
+    );
+  }
+
+  function migratePlaceMarkdown(md) {
+    return migrateLocationMarkdown(md, "place");
+  }
+
+  function migrateTeleportMarkdown(md) {
+    return migrateLocationMarkdown(md, "teleport");
+  }
+
   function render() {
     suppress = true;
-    titleEl().value = doc.title || "";
-    const root = rootEl();
-    root.innerHTML = "";
-    if (!doc.blocks.length) {
-      const hint = document.createElement("div");
-      hint.className = "empty-hint";
-      hint.textContent = "Enter у назві починає текст. Або перетягніть блок зліва чи файл справа";
-      root.appendChild(hint);
-    } else {
-      doc.blocks.forEach((block) => root.appendChild(renderBlock(block, 0)));
+    try {
+      titleEl().value = doc.title || "";
+      const root = rootEl();
+      root.innerHTML = "";
+      if (!doc.blocks.length) {
+        const hint = document.createElement("div");
+        hint.className = "empty-hint";
+        hint.textContent = "Enter у назві починає текст. Або перетягніть блок зліва чи файл справа";
+        root.appendChild(hint);
+      } else {
+        doc.blocks.forEach((block) => root.appendChild(renderBlock(block, 0)));
+      }
+      applySelectionClasses();
+    } finally {
+      // Always clear — a throw used to leave suppress=true and freeze all inserts.
+      suppress = false;
     }
-    applySelectionClasses();
-    suppress = false;
     requestMediaSoon();
     scheduleNestLayout();
   }
@@ -2446,9 +3295,11 @@
         changed();
       });
       el.addEventListener("keydown", (ev) => {
-        if (!convertDoubleHyphenAtCaret(ev)) return;
-        block.text = el.textContent || "";
-        changed();
+        // Do not early-return on every key — only sync after markdown convert.
+        if (convertDoubleHyphenAtCaret(ev)) {
+          block.text = el.textContent || "";
+          changed();
+        }
       });
       el.addEventListener("focus", () => clearBlockSelectionOutline());
       body.appendChild(el);
@@ -2457,8 +3308,16 @@
       el.className = "text";
       el.contentEditable = "true";
       el.spellcheck = false;
-      el.innerHTML = prepareHtml(block.markdown);
-      const plainMd = String(block.markdown || "");
+      let md = String(block.markdown || "");
+      if (/Місце\s*:/i.test(md) && !/qb-place-ctl/i.test(md)) {
+        md = migratePlaceMarkdown(md);
+        block.markdown = md;
+      } else if (/Телепорт\s*:/i.test(md) && !/qb-place-ctl/i.test(md)) {
+        md = migrateTeleportMarkdown(md);
+        block.markdown = md;
+      }
+      el.innerHTML = prepareHtml(md);
+      const plainMd = md;
       const plainLabel = plainMd.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
       if (/Діалог\s*:/i.test(plainMd)) wrap.classList.add("qb-dialog-block");
       if (/Кнопки\s*:/i.test(plainMd) || /Кнопка\s*:/i.test(plainMd)) {
@@ -2468,13 +3327,19 @@
         wrap.classList.add("qb-stats-block");
       }
       if (
-        /^(owner|id|місце|де|передумова|коли|час|телепорт|сейв|прапор|змінн|доп\.?\s*інфо)/i.test(plainLabel) ||
+        /^(owner|id|місце|де|локація|дні|дія|хто\s+ще|інформація|передумова|параметри|коли(?:,\s*(?:день|час))?|час|години\s+запуска|телепорт|сейв|прапор|змінн|доп\.?\s*інфо|ім['’']?я|активність|хтивість|відносини|поведінка|збудження|діяльність|вік|стать|адреса|наявні\s+предмети|статус(\s+у\s+грі)?|у\s+грі|телефон|vip)/i.test(
+          plainLabel
+        ) ||
         plainMd.includes("qb-days") ||
-        plainMd.includes("qb-when-row")
+        plainMd.includes("qb-when-row") ||
+        plainMd.includes("qb-clock-range") ||
+        plainMd.includes("qb-place-ctl") ||
+        plainMd.includes("qb-launch-hours")
       ) {
         wrap.classList.add("qb-field-row");
       }
       hydrateWidgets(el);
+      applyPageOwnerToDom(el, block);
       wireButtonRow(el);
       ensureButtonAdder(el);
       wireTextEdit(el, block);
@@ -2504,6 +3369,9 @@
     } else if (block.type === "banner") {
       body.appendChild(renderBanner(block, depth));
       wrap.classList.add("has-nested", "qb-banner-block");
+    } else if (block.type === "table") {
+      body.appendChild(renderTable(block));
+      wrap.classList.add("qb-table-block");
     } else if (block.type === "image" || block.type === "video" || block.type === "launch") {
       body.appendChild(renderMedia(block));
     } else if (block.type === "mirror") {
@@ -2658,6 +3526,7 @@
         note.spellcheck = false;
         note.innerHTML = prepareHtml(block.markdown);
         hydrateWidgets(note);
+        applyPageOwnerToDom(note, block);
         wireButtonRow(note);
         ensureButtonAdder(note);
         wireTextEdit(note, block, "markdown");
@@ -2775,18 +3644,128 @@
     return row;
   }
 
+  function dropColumnFromParent(colId) {
+    const hit = findBlock(doc.blocks, colId);
+    if (!hit || hit.block.type !== "column") return false;
+    hit.list.splice(hit.index, 1);
+    const parent = hit.parent;
+    if (parent && parent.type === "columns") {
+      const left = (parent.children || []).filter((c) => c && c.type === "column");
+      parent.children = left;
+      if (!left.length) {
+        const ph = findBlock(doc.blocks, parent.id);
+        if (ph) ph.list.splice(ph.index, 1);
+      }
+    }
+    return true;
+  }
+
+  function removeColumn(colId) {
+    if (bridge) bridge.checkpoint();
+    if (!dropColumnFromParent(colId)) return;
+    selectedIds = selectedIds.filter((id) => findBlock(doc.blocks, id));
+    if (!selectedIds.length) anchorId = null;
+    changed(true);
+    emitSelection();
+  }
+
+  function columnFrWeights(cols) {
+    const raw = (cols || []).map((c) => Math.max(0, Number(c.media_width) || 0));
+    if (!raw.length) return [1];
+    if (raw.every((w) => w <= 0)) return raw.map(() => 1);
+    return raw.map((w) => (w > 0 ? w : 1));
+  }
+
+  function applyColumnsTemplate(grid, cols) {
+    const weights = columnFrWeights(cols);
+    grid.style.gridTemplateColumns = weights
+      .map((w) => `minmax(48px, ${w}fr)`)
+      .join(" ");
+  }
+
+  function snapshotColumnPercents(cols, grid) {
+    const nodes = [...grid.querySelectorAll(":scope > .column")];
+    const widths = nodes.map((n) => Math.max(1, n.getBoundingClientRect().width));
+    const sum = widths.reduce((a, b) => a + b, 0) || 1;
+    let acc = 0;
+    cols.forEach((c, i) => {
+      if (i === cols.length - 1) {
+        c.media_width = Math.max(1, 100 - acc);
+      } else {
+        const p = Math.max(1, Math.round((widths[i] / sum) * 100));
+        c.media_width = p;
+        acc += p;
+      }
+    });
+  }
+
+  function wireColumnResize(grid, cols, leftIndex) {
+    if (leftIndex < 0 || leftIndex >= cols.length - 1) return;
+    const grip = document.createElement("div");
+    grip.className = "column-resize";
+    grip.title = "Змінити ширину";
+    let startX = 0;
+    let startLeft = 0;
+    let startRight = 0;
+    let pair = 0;
+    const onMove = (ev) => {
+      const dx = ev.clientX - startX;
+      const minPx = Math.max(48, pair * 0.08);
+      let nextLeft = startLeft + dx;
+      nextLeft = Math.max(minPx, Math.min(pair - minPx, nextLeft));
+      const share = Math.max(
+        2,
+        (Number(cols[leftIndex].media_width) || 0) + (Number(cols[leftIndex + 1].media_width) || 0)
+      );
+      cols[leftIndex].media_width = Math.max(1, Math.round((nextLeft / pair) * share));
+      cols[leftIndex + 1].media_width = Math.max(1, share - cols[leftIndex].media_width);
+      applyColumnsTemplate(grid, cols);
+    };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.body.classList.remove("qb-col-resizing");
+      // Renormalize all columns to ~100% from current pixel layout.
+      snapshotColumnPercents(cols, grid);
+      applyColumnsTemplate(grid, cols);
+      emitChange();
+    };
+    grip.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      snapshotColumnPercents(cols, grid);
+      applyColumnsTemplate(grid, cols);
+      const nodes = [...grid.querySelectorAll(":scope > .column")];
+      const leftEl = nodes[leftIndex];
+      const rightEl = nodes[leftIndex + 1];
+      if (!leftEl || !rightEl) return;
+      startX = ev.clientX;
+      startLeft = leftEl.getBoundingClientRect().width;
+      startRight = rightEl.getBoundingClientRect().width;
+      pair = startLeft + startRight;
+      if (pair < 2) return;
+      if (bridge) bridge.checkpoint();
+      document.body.classList.add("qb-col-resizing");
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    });
+    return grip;
+  }
+
   function renderColumns(block, depth) {
     const grid = document.createElement("div");
     grid.className = "columns";
     let cols = (block.children || []).filter((c) => c && c.type === "column");
-    while (cols.length < 2) {
+    // Keep whatever columns remain (1–N). Do not re-pad to 2 after a removal.
+    if (!cols.length) {
       const neu = emptyBlock("column");
       neu.children = [emptyBlock("text")];
-      cols.push(neu);
+      cols = [neu];
     }
-    if (cols.length > 2) cols = cols.slice(0, 2);
     block.children = cols;
-    cols.forEach((colBlock) => {
+    applyColumnsTemplate(grid, cols);
+    cols.forEach((colBlock, index) => {
       if (!Array.isArray(colBlock.children)) colBlock.children = [];
       if (!colBlock.children.length) colBlock.children.push(emptyBlock("text"));
       const col = document.createElement("div");
@@ -2794,10 +3773,364 @@
       col.dataset.path = `block:${colBlock.id}`;
       col.dataset.depth = String(depth + 1);
       col.dataset.parentId = colBlock.id;
+      col.dataset.columnId = colBlock.id;
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "column-delete";
+      del.title = "Прибрати колонку";
+      del.setAttribute("aria-label", "Прибрати колонку");
+      del.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+      del.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        removeColumn(colBlock.id);
+      });
+      col.appendChild(del);
       colBlock.children.forEach((child) => col.appendChild(renderBlock(child, depth + 1)));
+      if (index < cols.length - 1) {
+        const grip = wireColumnResize(grid, cols, index);
+        if (grip) col.appendChild(grip);
+      }
       grid.appendChild(col);
     });
     return grid;
+  }
+
+  const TABLE_FIXED_COLS = 5;
+  const TABLE_MAX_ROWS = 50;
+  const TABLE_DEFAULT_HEADERS = ["Час", "Дні", "Локація", "Дія", "Хто ще є в локації"];
+  const TABLE_LOC_COL = 2; // «Локація» values — red addresses (header stays normal)
+  const TABLE_MIN_COL_PCT = 8;
+
+  function defaultTableWidths() {
+    const w = Array(TABLE_FIXED_COLS).fill(Number((100 / TABLE_FIXED_COLS).toFixed(2)));
+    w[w.length - 1] = Number((100 - w.slice(0, -1).reduce((a, b) => a + b, 0)).toFixed(2));
+    return w;
+  }
+
+  function normalizeTableWidths(raw) {
+    const widths = Array.isArray(raw)
+      ? raw.map((v) => Math.max(TABLE_MIN_COL_PCT, Number(v) || 0))
+      : defaultTableWidths();
+    while (widths.length < TABLE_FIXED_COLS) widths.push(100 / TABLE_FIXED_COLS);
+    widths.length = TABLE_FIXED_COLS;
+    const sum = widths.reduce((a, b) => a + b, 0) || 1;
+    const scaled = widths.map((v) => Number(((v / sum) * 100).toFixed(2)));
+    scaled[scaled.length - 1] = Number(
+      (100 - scaled.slice(0, -1).reduce((a, b) => a + b, 0)).toFixed(2)
+    );
+    return scaled;
+  }
+
+  function parseTablePayload(block) {
+    let data = null;
+    try {
+      data = JSON.parse(String(block.markdown || "") || "{}");
+    } catch (_err) {
+      data = null;
+    }
+    const headers = Array.isArray(data?.headers)
+      ? data.headers.map((h) => String(h || ""))
+      : TABLE_DEFAULT_HEADERS.slice();
+    while (headers.length < TABLE_FIXED_COLS) headers.push(TABLE_DEFAULT_HEADERS[headers.length] || "");
+    headers.length = TABLE_FIXED_COLS;
+    // Migrate old short label → fixed schedule header.
+    if (String(headers[4] || "").trim() === "Хто ще") {
+      headers[4] = TABLE_DEFAULT_HEADERS[4];
+    }
+    let rows = Array.isArray(data?.rows) ? data.rows : [];
+    rows = rows.slice(0, TABLE_MAX_ROWS).map((raw) => {
+      const row = Array.isArray(raw) ? raw.map((c) => String(c || "")) : [];
+      while (row.length < TABLE_FIXED_COLS) row.push("");
+      row.length = TABLE_FIXED_COLS;
+      return row;
+    });
+    if (!rows.length) rows = [Array(TABLE_FIXED_COLS).fill("")];
+    return {
+      headers,
+      rows,
+      widths: normalizeTableWidths(data?.widths),
+      maxRows: TABLE_MAX_ROWS,
+    };
+  }
+
+  function serializeTablePayload(headers, rows, widths) {
+    return JSON.stringify({
+      headers: headers.slice(0, TABLE_FIXED_COLS),
+      rows: rows.slice(0, TABLE_MAX_ROWS).map((r) => {
+        const row = (r || []).slice(0, TABLE_FIXED_COLS).map((c) => String(c || ""));
+        while (row.length < TABLE_FIXED_COLS) row.push("");
+        return row;
+      }),
+      widths: normalizeTableWidths(widths),
+      maxRows: TABLE_MAX_ROWS,
+      fixedCols: TABLE_FIXED_COLS,
+    });
+  }
+
+  function syncTableFromDom(block, blockEl) {
+    const root = blockEl.querySelector?.(".qb-table-wrap") || blockEl;
+    if (!root || !root.querySelector) return;
+    const payload = parseTablePayload(block);
+    const headers = [...root.querySelectorAll("thead th[data-col]")].map((th) =>
+      String(th.childNodes[0]?.textContent || th.textContent || "").trim()
+    );
+    while (headers.length < TABLE_FIXED_COLS) headers.push("");
+    headers.length = TABLE_FIXED_COLS;
+    const rows = [...root.querySelectorAll("tbody tr")].map((tr) => {
+      const cells = [...tr.querySelectorAll("td[data-cell]")].map((td) => {
+        const place = td.querySelector(".qb-place-ctl");
+        if (place) return String(place.dataset.placeId || "").trim();
+        return String(td.innerText || "").replace(/\u00a0/g, " ").trimEnd();
+      });
+      while (cells.length < TABLE_FIXED_COLS) cells.push("");
+      cells.length = TABLE_FIXED_COLS;
+      return cells;
+    });
+    const widthAttr = root.dataset.widths;
+    let widths = payload.widths;
+    if (widthAttr) {
+      try {
+        widths = normalizeTableWidths(JSON.parse(widthAttr));
+      } catch (_err) {
+        /* keep */
+      }
+    }
+    block.markdown = serializeTablePayload(
+      headers.length ? headers : TABLE_DEFAULT_HEADERS.slice(),
+      rows.length ? rows : [Array(TABLE_FIXED_COLS).fill("")],
+      widths
+    );
+  }
+
+  function openSimpleMenu(x, y, items) {
+    document.querySelectorAll(".block-menu").forEach((el) => el.remove());
+    const menu = document.createElement("div");
+    menu.className = "block-menu";
+    items.forEach(({ label, onClick, disabled }) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "block-menu-item";
+      item.textContent = label;
+      item.disabled = Boolean(disabled);
+      item.addEventListener("click", () => {
+        menu.remove();
+        onClick();
+      });
+      menu.appendChild(item);
+    });
+    document.body.appendChild(menu);
+    const w = menu.offsetWidth || 180;
+    const h = menu.offsetHeight || 80;
+    menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - w - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - h - 8))}px`;
+    const close = (ev) => {
+      if (!menu.contains(ev.target)) {
+        menu.remove();
+        document.removeEventListener("mousedown", close, true);
+      }
+    };
+    setTimeout(() => document.addEventListener("mousedown", close, true), 0);
+  }
+
+  function renderTable(block) {
+    const payload = parseTablePayload(block);
+    block.markdown = serializeTablePayload(payload.headers, payload.rows, payload.widths);
+
+    const wrap = document.createElement("div");
+    wrap.className = "qb-table-wrap";
+    wrap.dataset.widths = JSON.stringify(payload.widths);
+
+    const scroller = document.createElement("div");
+    scroller.className = "qb-table-scroll";
+
+    const table = document.createElement("table");
+    table.className = "qb-table";
+    table.style.tableLayout = "fixed";
+
+    const colgroup = document.createElement("colgroup");
+    const applyWidths = () => {
+      const cols = [...colgroup.querySelectorAll("col")];
+      payload.widths = normalizeTableWidths(payload.widths);
+      cols.forEach((col, i) => {
+        col.style.width = `${payload.widths[i]}%`;
+      });
+      wrap.dataset.widths = JSON.stringify(payload.widths);
+      block.markdown = serializeTablePayload(payload.headers, payload.rows, payload.widths);
+    };
+    for (let i = 0; i < TABLE_FIXED_COLS; i++) {
+      const col = document.createElement("col");
+      col.className = "qb-table-data-col";
+      colgroup.appendChild(col);
+    }
+    table.appendChild(colgroup);
+    applyWidths();
+
+    const writePayload = () => {
+      block.markdown = serializeTablePayload(payload.headers, payload.rows, payload.widths);
+    };
+
+    const persistCells = () => {
+      syncTableFromDom(block, wrap.closest(".block") || wrap);
+      emitChange();
+    };
+
+    const rebuildFromDom = (mutator) => {
+      // Pull live cell text first, then mutate structure, then re-render
+      // without flushLiveMarkdown clobbering the new markdown from stale DOM.
+      if (bridge) bridge.checkpoint();
+      syncTableFromDom(block, wrap.closest(".block") || wrap);
+      const fresh = parseTablePayload(block);
+      payload.headers = fresh.headers;
+      payload.rows = fresh.rows;
+      payload.widths = fresh.widths;
+      mutator(payload);
+      writePayload();
+      flushEditingChips();
+      render();
+      emitChange();
+      if (bridge) bridge.statsChanged(countBlocks(doc.blocks), countMedia(doc.blocks));
+    };
+
+    const addRowBelow = (index) => {
+      rebuildFromDom((p) => {
+        if (p.rows.length >= TABLE_MAX_ROWS) return;
+        p.rows.splice(index + 1, 0, Array(TABLE_FIXED_COLS).fill(""));
+      });
+    };
+
+    const removeRowAt = (index) => {
+      rebuildFromDom((p) => {
+        if (p.rows.length <= 1) {
+          p.rows[0] = Array(TABLE_FIXED_COLS).fill("");
+        } else {
+          p.rows.splice(index, 1);
+        }
+      });
+    };
+
+    const removeTable = () => {
+      deleteBlocks([block.id]);
+    };
+
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    headRow.className = "qb-table-head-row";
+    payload.headers.forEach((label, colIndex) => {
+      const th = document.createElement("th");
+      th.dataset.col = String(colIndex);
+      th.contentEditable = "false";
+      th.appendChild(document.createTextNode(label));
+      if (colIndex < TABLE_FIXED_COLS - 1) {
+        const grip = document.createElement("div");
+        grip.className = "qb-table-col-resize";
+        grip.title = "Змінити ширину";
+        grip.addEventListener("mousedown", (ev) => {
+          if (ev.button !== 0) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          const startX = ev.clientX;
+          const leftPct = payload.widths[colIndex];
+          const rightPct = payload.widths[colIndex + 1];
+          const pair = leftPct + rightPct;
+          const tableW = Math.max(1, table.getBoundingClientRect().width);
+          if (bridge) bridge.checkpoint();
+          document.body.classList.add("qb-col-resizing");
+          const onMove = (moveEv) => {
+            const dxPct = ((moveEv.clientX - startX) / tableW) * 100;
+            let nextLeft = leftPct + dxPct;
+            nextLeft = Math.max(TABLE_MIN_COL_PCT, Math.min(pair - TABLE_MIN_COL_PCT, nextLeft));
+            payload.widths[colIndex] = Number(nextLeft.toFixed(2));
+            payload.widths[colIndex + 1] = Number((pair - nextLeft).toFixed(2));
+            applyWidths();
+          };
+          const onUp = () => {
+            document.removeEventListener("mousemove", onMove);
+            document.removeEventListener("mouseup", onUp);
+            document.body.classList.remove("qb-col-resizing");
+            applyWidths();
+            emitChange();
+          };
+          document.addEventListener("mousemove", onMove);
+          document.addEventListener("mouseup", onUp);
+        });
+        th.appendChild(grip);
+      }
+      headRow.appendChild(th);
+    });
+    headRow.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openSimpleMenu(ev.clientX, ev.clientY, [
+        { label: "Видалити таблицю", onClick: removeTable },
+      ]);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    payload.rows.forEach((row, rowIndex) => {
+      const tr = document.createElement("tr");
+      tr.dataset.row = String(rowIndex);
+      row.forEach((cell, colIndex) => {
+        const td = document.createElement("td");
+        td.dataset.cell = "1";
+        td.dataset.row = String(rowIndex);
+        td.dataset.col = String(colIndex);
+        td.spellcheck = false;
+        if (colIndex === TABLE_LOC_COL) {
+          td.contentEditable = "false";
+          td.classList.add("qb-table-loc");
+          const placeId = String(cell || "").trim();
+          const host = document.createElement("span");
+          host.className = "qb-place-ctl";
+          host.contentEditable = "false";
+          if (placeId) {
+            host.dataset.placeId = placeId;
+            const hit = locationsById[placeId];
+            host.dataset.placeLabel = hit
+              ? hit.path || hit.label || placeId
+              : placeId;
+            host.textContent = placeId;
+          }
+          td.appendChild(host);
+          hydratePlace(host);
+          td.addEventListener("qb-place-changed", () => {
+            payload.rows[rowIndex][colIndex] = String(host.dataset.placeId || "").trim();
+            persistCells();
+          });
+        } else {
+          td.contentEditable = "true";
+          td.textContent = cell;
+          td.addEventListener("input", () => {
+            payload.rows[rowIndex][colIndex] = String(td.innerText || "")
+              .replace(/\u00a0/g, " ");
+            persistCells();
+          });
+        }
+        tr.appendChild(td);
+      });
+      tr.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openSimpleMenu(ev.clientX, ev.clientY, [
+          {
+            label: "Додати рядок",
+            disabled: payload.rows.length >= TABLE_MAX_ROWS,
+            onClick: () => addRowBelow(rowIndex),
+          },
+          { label: "Видалити", onClick: () => removeRowAt(rowIndex) },
+        ]);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    scroller.appendChild(table);
+    wrap.appendChild(scroller);
+    return wrap;
   }
 
   function renderBanner(block, depth) {
@@ -2825,11 +4158,19 @@
   }
 
   function toggleDropdown(block, box, arrow, depth) {
-    block.open = !block.open;
-    arrow.textContent = block.open ? "▼" : "▶";
     const wrap = box.closest(".block");
     let col = box.querySelector(":scope > .column.nested");
-    if (!block.open) {
+    // Collapse: flush nested text/tables/widgets BEFORE removing DOM, otherwise
+    // NPC card / schedule edits never reach doc and are lost on save.
+    if (block.open) {
+      // Commit IME / focused field before reading DOM.
+      if (document.activeElement && document.activeElement.blur) {
+        document.activeElement.blur();
+      }
+      flushEditingChips();
+      flushLiveMarkdown();
+      block.open = false;
+      arrow.textContent = "▶";
       if (col) col.remove();
       if (wrap) wrap.classList.remove("has-nested");
       const note = box.querySelector(":scope > .note");
@@ -2838,6 +4179,8 @@
       scheduleNestLayout();
       return;
     }
+    block.open = true;
+    arrow.textContent = "▼";
     if (wrap) wrap.classList.add("has-nested");
     if (dropdownNeedsNote(block) && !box.querySelector(":scope > .note")) {
       const note = document.createElement("div");
@@ -2846,6 +4189,7 @@
       note.spellcheck = false;
       note.innerHTML = prepareHtml(block.markdown);
       hydrateWidgets(note);
+      applyPageOwnerToDom(note, block);
       wireButtonRow(note);
       ensureButtonAdder(note);
       wireTextEdit(note, block, "markdown");
@@ -3276,10 +4620,41 @@
     emitSelection();
   }
 
+  function flushLiveMarkdown() {
+    document.querySelectorAll(".block .text, .block .note").forEach((el) => {
+      const blockEl = el.closest(".block");
+      if (!blockEl) return;
+      const hit = findBlock(doc.blocks, blockEl.dataset.id);
+      if (!hit) return;
+      hit.block.markdown = serializeEditable(el);
+    });
+    document.querySelectorAll(".block .heading").forEach((el) => {
+      const blockEl = el.closest(".block");
+      if (!blockEl) return;
+      const hit = findBlock(doc.blocks, blockEl.dataset.id);
+      if (!hit || hit.block.type !== "heading") return;
+      hit.block.text = el.textContent || "";
+    });
+    document.querySelectorAll(".block .dd-title").forEach((el) => {
+      const blockEl = el.closest(".block");
+      if (!blockEl) return;
+      const hit = findBlock(doc.blocks, blockEl.dataset.id);
+      if (!hit) return;
+      hit.block.title = serializeTitleNodes(el);
+    });
+    document.querySelectorAll(".block.qb-table-block").forEach((blockEl) => {
+      const hit = findBlock(doc.blocks, blockEl.dataset.id);
+      if (!hit || hit.block.type !== "table") return;
+      syncTableFromDom(hit.block, blockEl);
+    });
+  }
+
   function changed(rerender = false) {
     if (suppress) return;
     if (rerender) {
       flushEditingChips();
+      // Keep clock/period/etc. before DOM rebuild (e.g. insert media).
+      flushLiveMarkdown();
       render();
     }
     emitChange();
@@ -3811,7 +5186,12 @@
     if (bridge) bridge.checkpoint();
     for (const id of removable.slice()) {
       const hit = findBlock(doc.blocks, id);
-      if (hit) hit.list.splice(hit.index, 1);
+      if (!hit) continue;
+      if (hit.block.type === "column") {
+        dropColumnFromParent(id);
+        continue;
+      }
+      hit.list.splice(hit.index, 1);
     }
     selectedIds = selectedIds.filter((id) => findBlock(doc.blocks, id));
     if (!selectedIds.length) anchorId = null;
@@ -3980,18 +5360,14 @@
     if (!blockClipboard.length) syncBlockClipboardFromHost();
     if (!blockClipboard.length) return;
     if (bridge) bridge.checkpoint();
-    let source = blockClipboardSource;
-    if (!source && bridge && typeof bridge.getQuestContext === "function") {
-      try {
-        const raw = bridge.getQuestContext();
-        source = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
-      } catch (_err) {
-        source = {};
-      }
-    }
-    source = source || {};
+    // Never fall back to the destination tab's context — that writes the wrong refDoc.
+    let source = blockClipboardSource && typeof blockClipboardSource === "object"
+      ? blockClipboardSource
+      : {};
+    const refDoc = String(source.relDoc || source.questPath || "").trim();
     const mirrors = blockClipboard.map((b) => {
       const id = uid();
+      const snap = clone(b);
       return {
         type: "mirror",
         id,
@@ -4012,10 +5388,13 @@
         foldable: true,
         children: [],
         refNpc: source.npc || "",
-        refDoc: source.relDoc || "",
+        refDoc,
         refBlockId: b.id || "",
         refTitle: mirrorLabelOf(b),
-        resolved: null,
+        // Provisional snapshot from clipboard so the paste is never empty
+        // while the host resolves the live owner (esp. unsaved source tabs).
+        resolved: snap,
+        resolvedMediaBase: source.mediaBase || "",
       };
     });
     const targetId =
@@ -4040,7 +5419,7 @@
           if (parsed.title != null) doc.title = parsed.title;
         }
       } catch (_err) {
-        /* keep stubs */
+        /* keep provisional clipboard snapshots */
       }
     }
     finish();
@@ -4640,13 +6019,27 @@
     rails.appendChild(line);
   }
 
+  function questBlockKindFromTransfer(dt) {
+    if (!dt) return "";
+    const direct = dt.getData("application/x-quest-block") || "";
+    if (direct) return direct;
+    const plain = dt.getData("text/plain") || dt.getData("text") || "";
+    if (plain.startsWith("quest-block:")) return plain.slice("quest-block:".length).trim();
+    return "";
+  }
+
   function onDragOver(ev) {
     const types = [...(ev.dataTransfer.types || [])];
-    const moving = !!dragIds || types.includes("application/x-quest-move") || types.some((t) => String(t).includes("text"));
-    const creating = types.includes("application/x-quest-block") || types.includes("Files");
+    const moving = !!dragIds || types.includes("application/x-quest-move");
+    const creating =
+      types.includes("application/x-quest-block") ||
+      types.includes("Files") ||
+      // Qt→Chromium often exposes only text/plain for palette drags.
+      types.includes("text/plain") ||
+      types.includes("text");
     if (!moving && !creating) return;
     ev.preventDefault();
-    ev.dataTransfer.dropEffect = dragIds ? "move" : "copy";
+    ev.dataTransfer.dropEffect = moving ? "move" : "copy";
     const column = columnAtPoint(ev.clientX, ev.clientY);
     const index = indexForY(column, ev.clientY);
     dropTarget = { column, index };
@@ -4681,7 +6074,7 @@
       slot.openDropdown.open = true;
     }
 
-    const neu = ev.dataTransfer.getData("application/x-quest-block");
+    const neu = questBlockKindFromTransfer(ev.dataTransfer);
     if (move) {
       if (bridge) bridge.checkpoint();
       for (const id of ids) {
@@ -4801,24 +6194,59 @@
   });
 
   window.editorAPI = {
-    load(json, base) {
+    load(json, base, ownerNpc) {
       suppress = true;
-      doc = typeof json === "string" ? JSON.parse(json) : json;
-      if (!doc.blocks) doc.blocks = [];
-      if (doc.scroll_y == null) doc.scroll_y = 0;
-      mediaBase = base || "";
-      selectedIds = [];
-      anchorId = null;
-      for (const key of Object.keys(mediaCache)) delete mediaCache[key];
-      render();
-      suppress = false;
+      try {
+        doc = typeof json === "string" ? JSON.parse(json) : json;
+        if (!doc.blocks) doc.blocks = [];
+        if (doc.scroll_y == null) doc.scroll_y = 0;
+        mediaBase = base || "";
+        selectedIds = [];
+        anchorId = null;
+        for (const key of Object.keys(mediaCache)) delete mediaCache[key];
+        // Owner must be known before render so empty owner: / stats labels fill in.
+        if (ownerNpc != null && String(ownerNpc).trim()) {
+          setOwnerLabel(ownerNpc);
+        } else {
+          refreshOwnerFromContext();
+        }
+        render();
+      } finally {
+        suppress = false;
+      }
       if (bridge) bridge.statsChanged(countBlocks(doc.blocks), countMedia(doc.blocks));
       restoreScroll();
     },
+    setOwner(npcName) {
+      setOwnerLabel(npcName);
+      reapplyPageOwnerEverywhere();
+    },
+    setLocationsTree(payload) {
+      const data = typeof payload === "string" ? JSON.parse(payload || "{}") : payload;
+      setLocationsData(data || {});
+    },
+    setNpcNames(payload) {
+      const data = typeof payload === "string" ? JSON.parse(payload || "[]") : payload;
+      setNpcNamesData(Array.isArray(data) ? data : []);
+    },
     getDocument() {
-      flushEditingChips();
-      doc.title = titleEl().value;
-      doc.scroll_y = currentScrollY();
+      // Blur first so the last keystroke / IME composition is in the DOM,
+      // then flush every visible field into `doc` before Python save reads it.
+      try {
+        if (document.activeElement && document.activeElement.blur) {
+          document.activeElement.blur();
+        }
+        flushEditingChips();
+        flushLiveMarkdown();
+      } catch (_err) {
+        /* still return doc — never fail the whole save because one field choked */
+      }
+      try {
+        doc.title = titleEl().value;
+        doc.scroll_y = currentScrollY();
+      } catch (_err) {
+        /* keep previous title/scroll */
+      }
       return JSON.stringify(doc);
     },
     setBlockClipboard(raw) {
@@ -4842,12 +6270,16 @@
         const parsed = typeof enriched === "string" ? JSON.parse(enriched || "{}") : enriched;
         if (parsed && Array.isArray(parsed.blocks)) {
           suppress = true;
-          doc.blocks = parsed.blocks;
-          render();
-          suppress = false;
+          try {
+            doc.blocks = parsed.blocks;
+            render();
+          } finally {
+            suppress = false;
+          }
           if (bridge) bridge.statsChanged(countBlocks(doc.blocks), countMedia(doc.blocks));
         }
       } catch (_err) {
+        suppress = false;
         /* ignore */
       }
     },
@@ -4879,8 +6311,18 @@
       const at = Math.max(0, Math.min(index ?? list.length, list.length));
       list.splice(at, 0, block);
       selectedIds = [block.id];
-      changed(true);
-      emitSelection();
+      // Recover if a previous render crash left suppress stuck (UI frozen, doc updated).
+      const wasSuppressed = suppress;
+      suppress = false;
+      try {
+        changed(true);
+        emitSelection();
+      } catch (err) {
+        console.error("insertBlock render failed", err);
+        suppress = false;
+        throw err;
+      }
+      return `inserted:${block.id}:at=${at}:root=${doc.blocks.length}:wasSuppressed=${wasSuppressed ? 1 : 0}`;
     },
     replaceDocument(json) {
       this.load(json, mediaBase);
@@ -4931,6 +6373,8 @@
   function bindBridge(host) {
     bridge = host;
     bridge.ready();
+    refreshOwnerFromContext();
+    reapplyPageOwnerEverywhere();
     requestMediaSoon();
     scheduleNestLayout();
   }

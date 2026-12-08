@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 from quest_builder.models import MIME_FILE, MIME_NEW, VIDEO_EXT, Block, Document, kind_of, make_block
 from quest_builder.thumbs import exported_preview, resolve_media_path
 from quest_builder.ui.dnd import claim_file_drop, paths_from_mime
+from quest_builder.ui.dnd_log import dnd_log
 from quest_builder.ui.inline_video import InlineVideoOverlay
 from quest_builder.ui.media_scheme import MediaSchemeHandler, media_url
 
@@ -127,11 +128,23 @@ class EditorBridge(QObject):
         if callable(opener):
             opener(str(ref_doc or ""), str(ref_block_id or ""))
 
+    @Slot(str)
+    def openNpcQuest(self, rel_path: str) -> None:  # noqa: N802
+        """Open a quest from the NPC home «Квести» list."""
+        host = self.parent()
+        opener = getattr(getattr(host, "host", None), "open_npc_quest", None)
+        if callable(opener):
+            opener(str(rel_path or ""))
+
     @Slot(str, result=str)
     def resolveMirrorsPayload(self, payload: str) -> str:  # noqa: N802
         """Re-enrich mirror blocks in a document JSON string."""
         host = self.parent()
-        root = getattr(host, "_game_project_root", "") or ""
+        root = (
+            getattr(host, "_game_project_root", "")
+            or getattr(getattr(host, "host", None), "game_project_root", "")
+            or ""
+        )
         try:
             data = json.loads(payload or "{}")
         except json.JSONDecodeError:
@@ -139,9 +152,26 @@ class EditorBridge(QObject):
         if not isinstance(data, dict):
             return payload or "{}"
         try:
-            from quest_builder.project import enrich_mirrors
+            from quest_builder.project import enrich_mirrors, rel_doc_for
 
-            enrich_mirrors(data, root)
+            live_docs: dict = {}
+            workspace = getattr(getattr(host, "host", None), "_workspace", None)
+            if workspace is not None:
+                for session in getattr(workspace, "sessions", {}).values():
+                    path = getattr(session, "project_path", None) or ""
+                    if not path:
+                        continue
+                    try:
+                        doc = session.editor.document()
+                    except Exception:
+                        continue
+                    live_docs[str(Path(path).resolve())] = doc
+                    if root:
+                        try:
+                            live_docs[rel_doc_for(path, root)] = doc
+                        except Exception:
+                            pass
+            enrich_mirrors(data, root or None, live_docs=live_docs or None)
             return json.dumps(data, ensure_ascii=False)
         except Exception:
             return payload or "{}"
@@ -210,6 +240,9 @@ class WebEditorHost(QWidget):
         self._pending_load: tuple[dict, str] | None = None
         self._media_base = ""
         self._game_project_root = ""
+        self._locations_tree: list = []
+        self._locations_by_id: dict = {}
+        self._npc_names: list[str] = []
         self._thumb_wait: dict[str, list[str]] = {}
         self._play_urls: dict[str, str] = {}
         self._video_overlay: InlineVideoOverlay | None = None
@@ -234,6 +267,11 @@ class WebEditorHost(QWidget):
         # Own profile per editor so qbmedia:// handlers do not clobber each other
         # when several quest tabs are open.
         self._profile = QWebEngineProfile(f"quest-tab-{id(self)}", self)
+        # Avoid serving a stale editor.js after portable updates (collapse-flush etc.).
+        try:
+            self._profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
+        except Exception:
+            pass
         self._media_handler = MediaSchemeHandler(self)
         self._profile.installUrlSchemeHandler(b"qbmedia", self._media_handler)
         page = QWebEnginePage(self._profile, self.view)
@@ -258,8 +296,18 @@ class WebEditorHost(QWidget):
         self.setAcceptDrops(True)
         self.view.setAcceptDrops(True)
         self.view.installEventFilter(self)
+        # Chromium often delivers drag/drop to an inner child, not the view itself.
+        QTimer.singleShot(0, self._install_drop_filters)
+        self.view.loadFinished.connect(lambda _ok: self._install_drop_filters())
 
-        self.view.load(QUrl.fromLocalFile(str(editor_index())))
+        index = editor_index()
+        # Cache-bust local index so editor.js?v=… inside it is re-fetched after updates.
+        url = QUrl.fromLocalFile(str(index))
+        try:
+            url.setQuery(f"v={int(index.stat().st_mtime)}")
+        except OSError:
+            pass
+        self.view.load(url)
 
         thumbs = getattr(host, "thumbs", None)
         if thumbs is not None:
@@ -289,6 +337,30 @@ class WebEditorHost(QWidget):
         if self._page_ready and self._doc.blocks:
             self.load_document(self._doc, self._media_base)
 
+    def set_locations_tree(self, tree: list | None, by_id: dict | None = None) -> None:
+        self._locations_tree = list(tree or [])
+        self._locations_by_id = dict(by_id or {})
+        if not self._page_ready:
+            return
+        payload = json.dumps(
+            {"tree": self._locations_tree, "byId": self._locations_by_id},
+            ensure_ascii=False,
+        )
+        self._run(
+            "window.editorAPI && window.editorAPI.setLocationsTree && "
+            f"window.editorAPI.setLocationsTree({payload})"
+        )
+
+    def set_npc_names(self, names: list[str] | None) -> None:
+        self._npc_names = [str(n) for n in (names or []) if str(n).strip()]
+        if not self._page_ready:
+            return
+        payload = json.dumps(self._npc_names, ensure_ascii=False)
+        self._run(
+            "window.editorAPI && window.editorAPI.setNpcNames && "
+            f"window.editorAPI.setNpcNames({payload})"
+        )
+
     def load_document(self, data: dict | Document, media_base: str = "") -> None:
         self.stop_inline_video(restore=False)
         if isinstance(data, Document):
@@ -299,22 +371,63 @@ class WebEditorHost(QWidget):
             payload = self._doc.to_dict()
         self._media_base = media_base or getattr(self.host, "_media_base", "") or ""
         root = self._game_project_root or getattr(self.host, "game_project_root", "") or ""
-        if root:
-            try:
-                from quest_builder.project import enrich_mirrors
+        try:
+            from quest_builder.project import enrich_mirrors, rel_doc_for
 
-                enrich_mirrors(payload, root)
-            except Exception:
-                pass
+            live_docs: dict = {}
+            workspace = getattr(self.host, "_workspace", None)
+            if workspace is not None:
+                for session in getattr(workspace, "sessions", {}).values():
+                    path = getattr(session, "project_path", None) or ""
+                    if not path:
+                        continue
+                    try:
+                        live_docs[str(Path(path).resolve())] = session.editor.document()
+                    except Exception:
+                        continue
+                    if root:
+                        try:
+                            live_docs[rel_doc_for(path, root)] = session.editor.document()
+                        except Exception:
+                            pass
+            if root or live_docs:
+                enrich_mirrors(payload, root or None, live_docs=live_docs or None)
+        except Exception:
+            pass
         self._thumb_wait.clear()
         self._play_urls.clear()
         if not self._page_ready:
             self._pending_load = (payload, self._media_base)
             return
+        locs = json.dumps(
+            {"tree": self._locations_tree, "byId": self._locations_by_id},
+            ensure_ascii=False,
+        )
+        owner_npc = ""
+        try:
+            getter = getattr(self.host, "quest_context", None)
+            if callable(getter):
+                owner_npc = str((getter() or {}).get("npc") or "")
+        except Exception:
+            owner_npc = ""
+        if not owner_npc and self._media_base:
+            try:
+                from quest_builder.project import npc_name_from_quest_path
+
+                # media_base is the NPC folder for both …/quest.json and …/page/quest.json
+                owner_npc = Path(self._media_base).name
+            except Exception:
+                owner_npc = ""
+        npcs = json.dumps(self._npc_names, ensure_ascii=False)
         script = (
+            "window.editorAPI && window.editorAPI.setLocationsTree && "
+            f"window.editorAPI.setLocationsTree({locs});"
+            "window.editorAPI && window.editorAPI.setNpcNames && "
+            f"window.editorAPI.setNpcNames({npcs});"
             "window.editorAPI.load("
             f"{json.dumps(payload, ensure_ascii=False)},"
-            f"{json.dumps(self._media_base)}"
+            f"{json.dumps(self._media_base)},"
+            f"{json.dumps(owner_npc)}"
             ");"
         )
         self._run(script)
@@ -326,11 +439,16 @@ class WebEditorHost(QWidget):
 
     def fetch_document(self, callback) -> None:
         def _done(raw) -> None:
+            # Use the locally parsed snapshot — a queued documentChanged from an
+            # older emit can otherwise overwrite self._doc before callback runs
+            # (worse with large NPC-home embeds on the WebChannel).
+            parsed = None
             try:
-                self._doc = Document.from_dict(json.loads(raw or "{}"))
+                parsed = Document.from_dict(json.loads(raw or "{}"))
+                self._doc = parsed
             except (TypeError, ValueError, json.JSONDecodeError):
-                pass
-            callback(self._doc)
+                parsed = None
+            callback(parsed if parsed is not None else self._doc)
 
         self._run("window.editorAPI.getDocument()", _done)
 
@@ -393,21 +511,54 @@ class WebEditorHost(QWidget):
     def insert_block(self, block: Block, path: dict | None = None, index: int | None = None) -> None:
         path = path or {"path": "root", "parentId": "", "depth": 0}
         at = len(self._doc.blocks) if index is None else index
+        # Pass JSON as a string (not a raw JS object literal). Large HTML in
+        # markdown is safer for runJavaScript this way, and we can log failures.
+        payload = json.dumps(block.to_dict(), ensure_ascii=False)
+        path_json = json.dumps(path, ensure_ascii=False)
         script = (
-            "window.editorAPI.insertBlock("
-            f"{json.dumps(block.to_dict(), ensure_ascii=False)},"
-            f"{json.dumps(path, ensure_ascii=False)},"
+            "(() => { try { "
+            "const r = window.editorAPI.insertBlock("
+            f"{json.dumps(payload)},"
+            f"{json.dumps(path_json)},"
             f"{int(at)}"
             ");"
+            "return r == null ? 'ok' : String(r);"
+            "} catch (err) { return 'ERR:' + (err && err.stack ? err.stack : err); } })()"
         )
-        self._run(script)
+        dnd_log(f"insert_block JS bytes={len(payload)} at={at}")
+
+        def _done(raw) -> None:
+            dnd_log(f"insert_block JS result={raw!r}")
+
+        self._run(script, _done)
 
     def replace_document(self, data: dict | Document) -> None:
         self.load_document(data, getattr(self.host, "_media_base", "") or "")
 
+    def _page_owner_name(self) -> str:
+        """NPC folder name shown as «Owner …» on the page header."""
+        try:
+            getter = getattr(self.host, "quest_context", None)
+            if callable(getter):
+                name = str((getter() or {}).get("npc") or "").strip()
+                if name:
+                    return name
+        except Exception:
+            pass
+        base = getattr(self, "_media_base", "") or getattr(self.host, "_media_base", "") or ""
+        if base:
+            try:
+                return Path(base).name
+            except Exception:
+                return ""
+        return ""
+
+    def _make_block(self, kind: str) -> Block:
+        return make_block(kind, owner=self._page_owner_name())
+
     def _on_insert_kind(self, kind: str, path_json: str, index: int) -> None:
         self.host.checkpoint()
-        block = make_block(kind)
+        block = self._make_block(kind)
         try:
             path = json.loads(path_json) if path_json else {"path": "root"}
         except json.JSONDecodeError:
@@ -417,7 +568,7 @@ class WebEditorHost(QWidget):
     def add_block(self, kind: str) -> None:
         """Palette insert with Дія / крок / nest rules on the JSON tree."""
         self.host.checkpoint()
-        block = make_block(kind)
+        block = self._make_block(kind)
         selected = self._selected[0] if self._selected else None
         hit = _find(self._doc.blocks, selected) if selected else None
 
@@ -643,52 +794,126 @@ class WebEditorHost(QWidget):
             yield from self._walk(node.blocks)
             yield from self._walk_list(node.children)
 
+    def _install_drop_filters(self) -> None:
+        """Route Qt palette/file drops to the view — not the Chromium child HWND.
+
+        Chromium's host child often accepts drops for HTML5 and then rejects
+        custom Qt MIME, which blocks the parent view. Disable AcceptDrops on
+        descendants so DragEnter/Drop land on QWebEngineView, where we handle
+        MIME_NEW. In-page HTML5 block moves stay inside Chromium and still work.
+        """
+        self.setAcceptDrops(True)
+        self.view.setAcceptDrops(True)
+        self.view.installEventFilter(self)
+        try:
+            children = list(self.view.findChildren(QWidget))
+        except Exception:
+            children = []
+        proxy = self.view.focusProxy()
+        if isinstance(proxy, QWidget) and proxy not in children:
+            children.append(proxy)
+        disabled = 0
+        for widget in children:
+            if widget is None or widget is self.view:
+                continue
+            try:
+                widget.setAcceptDrops(False)
+                disabled += 1
+            except Exception:
+                pass
+        dnd_log(
+            f"install_drop_filters view.accept={self.view.acceptDrops()} "
+            f"children={len(children)} disabled={disabled} "
+            f"proxy={type(proxy).__name__ if proxy is not None else None}"
+        )
+
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        # Keep Chromium host children from stealing Qt palette drops.
+        if event.type() == QEvent.Type.ChildAdded and watched is self.view:
+            child = event.child()
+            if isinstance(child, QWidget):
+                try:
+                    child.setAcceptDrops(False)
+                    dnd_log(f"ChildAdded disable drops: {type(child).__name__}")
+                except Exception:
+                    pass
+            return False
+
         # Only steal palette/file drops. Internal HTML5 block moves must reach the page.
-        if watched is self.view and event.type() in (
+        if event.type() in (
             QEvent.Type.DragEnter,
             QEvent.Type.DragMove,
             QEvent.Type.Drop,
         ):
             mime = event.mimeData()
-            external = (
-                mime.hasFormat(MIME_NEW)
-                or mime.hasFormat(MIME_FILE)
-                or bool(paths_from_mime(mime))
+            formats = []
+            try:
+                formats = list(mime.formats()) if mime is not None else []
+            except Exception:
+                formats = []
+            external = bool(
+                mime is not None
+                and (
+                    mime.hasFormat(MIME_NEW)
+                    or mime.hasFormat(MIME_FILE)
+                    or bool(paths_from_mime(mime))
+                )
             )
+            if watched is self.view or external:
+                dnd_log(
+                    f"filter {event.type().name} watched={type(watched).__name__} "
+                    f"is_view={watched is self.view} external={external} formats={formats}"
+                )
+            if watched is not self.view:
+                return False
             if not external:
                 return False
             if event.type() == QEvent.Type.Drop:
-                self._handle_drop(event)
+                self._handle_drop(event, watched)
             else:
                 self._accept_drag(event)
             return True
         return super().eventFilter(watched, event)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        dnd_log("WebEditorHost.dragEnterEvent")
         self._accept_drag(event)
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
         self._accept_drag(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
-        self._handle_drop(event)
+        dnd_log("WebEditorHost.dropEvent")
+        self._handle_drop(event, self)
 
     def _accept_drag(self, event) -> None:
         mime = event.mimeData()
-        if mime.hasFormat(MIME_NEW) or mime.hasFormat(MIME_FILE) or paths_from_mime(mime):
+        ok = bool(
+            mime.hasFormat(MIME_NEW) or mime.hasFormat(MIME_FILE) or paths_from_mime(mime)
+        )
+        dnd_log(f"_accept_drag ok={ok} formats={list(mime.formats())}")
+        if ok:
             event.acceptProposedAction()
             return
         event.ignore()
 
-    def _handle_drop(self, event) -> None:
+    def _handle_drop(self, event, watched=None) -> None:
         mime = event.mimeData()
         pos = event.position().toPoint()
+        # Map from the Chromium child (if any) into the web view.
+        source = watched if isinstance(watched, QWidget) else self.view
+        try:
+            if source is not self.view:
+                pos = source.mapTo(self.view, pos)
+        except Exception:
+            pass
         x, y = int(pos.x()), int(pos.y())
+        dnd_log(f"handle_drop watched={type(source).__name__} pos=({x},{y})")
         self.host.checkpoint()
 
         def place(block: Block) -> None:
             def _done(raw) -> None:
+                dnd_log(f"dropTargetAt raw={raw!r}")
                 try:
                     target = json.loads(raw or "{}")
                 except (TypeError, ValueError, json.JSONDecodeError):
@@ -701,13 +926,21 @@ class WebEditorHost(QWidget):
                 index = target.get("index")
                 if index is None:
                     index = len(self._doc.blocks)
+                dnd_log(f"insert_block type={block.type} path={path} index={index}")
                 self.insert_block(block, path, int(index))
 
             self._run(f"window.editorAPI.dropTargetAt({x}, {y})", _done)
 
         if mime.hasFormat(MIME_NEW):
-            kind = bytes(mime.data(MIME_NEW)).decode("utf-8")
-            place(make_block(kind))
+            kind = bytes(mime.data(MIME_NEW)).decode("utf-8").strip()
+            dnd_log(f"MIME_NEW kind={kind!r}")
+            try:
+                block = self._make_block(kind)
+            except Exception as exc:
+                dnd_log(f"make_block FAILED: {exc!r}")
+                event.ignore()
+                return
+            place(block)
             event.acceptProposedAction()
             return
         paths = paths_from_mime(mime)
@@ -716,7 +949,11 @@ class WebEditorHost(QWidget):
             if kind:
                 if mime.hasFormat(MIME_FILE):
                     claim_file_drop(mime)
-                block = make_block(kind)
+                try:
+                    block = self._make_block(kind)
+                except Exception:
+                    event.ignore()
+                    return
                 block.path = paths[0]
                 place(block)
                 event.acceptProposedAction()

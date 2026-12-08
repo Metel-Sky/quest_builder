@@ -113,6 +113,32 @@ QPushButton#leftModeBtn:checked {
 }
 QLabel#projectTreeTitle { font-weight: 650; color: #ececec; }
 QLabel#projectTreeHint { color: #8d8d96; font-size: 12px; }
+QWidget#projectTreeFolderRow {
+  background: transparent;
+  border: none;
+}
+QLabel#projectTreeFolderName {
+  background: transparent;
+  color: #ececec;
+  border: none;
+  padding: 0;
+}
+QToolButton#treeCreateQuestBtn {
+  background: #45464f;
+  color: #ffffff;
+  border: none;
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  min-height: 18px;
+}
+QToolButton#treeCreateQuestBtn:hover {
+  background: #565762;
+}
+QToolButton#treeCreateQuestBtn:pressed {
+  background: #3a3b42;
+}
 QTreeWidget#projectTreeView {
   background-color: #222328;
   border: none;
@@ -149,12 +175,13 @@ QTreeWidget#projectTreeView::branch:selected:!active {
   border-image: none;
 }
 QWidget#palette[dropDelete="true"] {
-  background: #2a1515;
-  border: 2px solid #c45a5a;
+  background: #3a1212;
+  border: none;
 }
 QLabel#deleteHint {
-  color: #ffd0d0;
-  background: #5a2020;
+  color: #ff6b6b;
+  background: transparent;
+  border: none;
   border-radius: 6px;
   padding: 8px;
   font-weight: 650;

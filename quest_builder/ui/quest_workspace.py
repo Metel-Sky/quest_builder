@@ -7,9 +7,10 @@ import json
 from pathlib import Path
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QDrag, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QSizePolicy,
@@ -20,8 +21,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from quest_builder.models import Document, make_block
+MIME_SESSION = "application/x-qb-session-id"
+
+from quest_builder.models import MIME_FILE, MIME_NEW, Document, make_block
 from quest_builder.thumbs import resolve_media_path
+from quest_builder.ui.dnd import paths_from_mime
+from quest_builder.ui.dnd_log import dnd_log
 from quest_builder.ui.web_host import WebEditorHost
 
 
@@ -95,6 +100,18 @@ class _SessionHost:
     def open_mirror_owner(self, ref_doc: str, ref_block_id: str) -> None:
         self._workspace.window.open_mirror_owner(ref_doc, ref_block_id)
 
+    def open_npc_quest(self, rel_path: str) -> None:
+        window = self._workspace.window
+        session = self._session
+        npc_folder = ""
+        if session.project_path and str(session.project_path).lower().endswith("npc.json"):
+            npc_folder = str(Path(session.project_path).parent)
+        elif session.media_base:
+            npc_folder = session.media_base
+        opener = getattr(window, "open_npc_quest", None)
+        if callable(opener):
+            opener(npc_folder, rel_path)
+
     @property
     def game_project_root(self) -> str:
         return self._session.game_project_root or getattr(self._workspace.window, "game_project_root", "") or ""
@@ -104,11 +121,16 @@ class QuestTabBar(QTabBar):
     """Tab strip whose background plaque extends under the canvas without moving label/×."""
 
     PLAQUE = 8
+    tab_drop_reorder = Signal(int, int)  # from_index, to_index
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
         self._hover = -1
+        self._press_index = -1
+        self._press_pos = QPoint()
+        self._dragging = False
 
     def tabSizeHint(self, index: int) -> QSize:  # noqa: N802
         size = super().tabSizeHint(index)
@@ -126,18 +148,94 @@ class QuestTabBar(QTabBar):
         super().resizeEvent(event)
         self._place_close_buttons()
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            self._press_index = self.tabAt(pos)
+            self._press_pos = QPoint(pos)
+            self._dragging = False
+            # Don't start a tab drag from the close button.
+            button = self.tabButton(self._press_index, QTabBar.ButtonPosition.RightSide) if self._press_index >= 0 else None
+            if button is not None and button.isVisible() and button.geometry().contains(pos):
+                self._press_index = -1
+        super().mousePressEvent(event)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         hover = self.tabAt(event.position().toPoint())
         if hover != self._hover:
             self._hover = hover
             self.update()
+        if (
+            self._press_index >= 0
+            and not self._dragging
+            and event.buttons() & Qt.MouseButton.LeftButton
+            and (event.position().toPoint() - self._press_pos).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            sid = self.tabData(self._press_index)
+            if sid is not None:
+                self._dragging = True
+                drag = QDrag(self)
+                mime = QMimeData()
+                mime.setData(MIME_SESSION, str(int(sid)).encode("utf-8"))
+                mime.setText(self.tabText(self._press_index))
+                drag.setMimeData(mime)
+                drag.exec(Qt.DropAction.MoveAction)
+                self._press_index = -1
+                self._dragging = False
+                return
         super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._press_index = -1
+        self._dragging = False
+        super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         if self._hover != -1:
             self._hover = -1
             self.update()
         super().leaveEvent(event)
+
+    def _session_from_mime(self, mime) -> int | None:
+        if mime is None or not mime.hasFormat(MIME_SESSION):
+            return None
+        try:
+            return int(bytes(mime.data(MIME_SESSION)).decode("utf-8"))
+        except (TypeError, ValueError):
+            return None
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._session_from_mime(event.mimeData()) is not None:
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if self._session_from_mime(event.mimeData()) is not None:
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        sid = self._session_from_mime(event.mimeData())
+        if sid is None:
+            event.ignore()
+            return
+        from_index = -1
+        for i in range(self.count()):
+            if self.tabData(i) == sid:
+                from_index = i
+                break
+        if from_index < 0:
+            event.ignore()
+            return
+        to_index = self.tabAt(event.position().toPoint())
+        if to_index < 0:
+            to_index = self.count() - 1
+        if to_index != from_index:
+            self.tab_drop_reorder.emit(from_index, to_index)
+        event.acceptProposedAction()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -204,9 +302,10 @@ class QuestTabBar(QTabBar):
 
 
 class _PaneFrame(QFrame):
-    """Clickable frame that reports focus pane index."""
+    """Clickable frame that reports focus pane index and accepts tab drops."""
 
     clicked = Signal(int)
+    session_dropped = Signal(int, int, object)  # pane, sid, local QPoint | None
 
     def __init__(self, index: int, parent=None) -> None:
         super().__init__(parent)
@@ -214,6 +313,7 @@ class _PaneFrame(QFrame):
         self.setObjectName("questPane")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setAcceptDrops(True)
         # Full-bleed WebEngine; rounded stroke is #canvas-chrome inside the page.
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -221,6 +321,7 @@ class _PaneFrame(QFrame):
         self.body = QWidget(self)
         self.body.setObjectName("questPaneBody")
         self.body.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.body.setAcceptDrops(True)
         body_layout = QVBoxLayout(self.body)
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(0)
@@ -228,20 +329,120 @@ class _PaneFrame(QFrame):
         self._editor: WebEditorHost | None = None
 
     def set_editor(self, editor: WebEditorHost | None) -> None:
+        if self._editor is editor:
+            if editor is not None:
+                editor.show()
+            return
+        if self._editor is not None:
+            self._editor.removeEventFilter(self)
+            view = getattr(self._editor, "view", None)
+            if view is not None:
+                view.removeEventFilter(self)
         layout = self.body.layout()
         while layout.count():
             item = layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.setParent(None)
+                widget.hide()
         self._editor = editor
         if editor is not None:
             layout.addWidget(editor)
             editor.show()
+            editor.installEventFilter(self)
+            view = getattr(editor, "view", None)
+            if view is not None:
+                view.installEventFilter(self)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         self.clicked.emit(self.index)
         super().mousePressEvent(event)
+
+    def _session_from_mime(self, mime) -> int | None:
+        if mime is None or not mime.hasFormat(MIME_SESSION):
+            return None
+        try:
+            return int(bytes(mime.data(MIME_SESSION)).decode("utf-8"))
+        except (TypeError, ValueError):
+            return None
+
+    def _is_palette_mime(self, mime) -> bool:
+        if mime is None:
+            return False
+        return (
+            mime.hasFormat(MIME_NEW)
+            or mime.hasFormat(MIME_FILE)
+            or bool(paths_from_mime(mime))
+        )
+
+    def _forward_palette_drag(self, event, watched=None) -> bool:
+        """Palette/file drops belong to the web editor — never ignore them here."""
+        if self._editor is None or not self._is_palette_mime(event.mimeData()):
+            return False
+        et = event.type()
+        if et == QEvent.Type.Drop:
+            handle = getattr(self._editor, "_handle_drop", None)
+            if callable(handle):
+                handle(event, watched if watched is not None else self._editor)
+            else:
+                event.ignore()
+                return True
+        else:
+            event.acceptProposedAction()
+        return True
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        et = event.type()
+        if et not in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop):
+            return False
+        sid = self._session_from_mime(event.mimeData())
+        if sid is None:
+            # Palette/file drops: do not steal — WebEditorHost handles them on the view.
+            return False
+        if et == QEvent.Type.Drop:
+            pos = event.position().toPoint() if hasattr(event, "position") else None
+            if pos is not None and watched is not self:
+                try:
+                    pos = watched.mapTo(self, pos)
+                except Exception:
+                    pass
+            self.session_dropped.emit(self.index, sid, pos)
+            event.acceptProposedAction()
+        else:
+            event.acceptProposedAction()
+        return True
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._session_from_mime(event.mimeData()) is not None:
+            dnd_log("pane.dragEnter session")
+            event.acceptProposedAction()
+            return
+        if self._forward_palette_drag(event, self):
+            dnd_log("pane.dragEnter forward palette")
+            return
+        dnd_log(f"pane.dragEnter IGNORE formats={list(event.mimeData().formats())}")
+        event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if self._session_from_mime(event.mimeData()) is not None:
+            event.acceptProposedAction()
+            return
+        if self._forward_palette_drag(event, self):
+            return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        sid = self._session_from_mime(event.mimeData())
+        if sid is not None:
+            pos = event.position().toPoint() if hasattr(event, "position") else None
+            self.session_dropped.emit(self.index, sid, pos)
+            event.acceptProposedAction()
+            return
+        if self._forward_palette_drag(event, self):
+            dnd_log("pane.drop forward palette")
+            return
+        dnd_log(f"pane.drop IGNORE formats={list(event.mimeData().formats())}")
+        event.ignore()
 
 
 class QuestWorkspace(QWidget):
@@ -269,14 +470,14 @@ class QuestWorkspace(QWidget):
         self.tabs.setObjectName("questTabs")
         self.tabs.setDocumentMode(True)
         self.tabs.setTabsClosable(True)
-        self.tabs.setMovable(True)
+        self.tabs.setMovable(False)
         self.tabs.setExpanding(False)
         self.tabs.setUsesScrollButtons(True)
         self.tabs.setDrawBase(False)
         self.tabs.currentChanged.connect(self._on_tab_current)
         self.tabs.tabCloseRequested.connect(self._on_tab_close)
         self.tabs.tabBarClicked.connect(self._on_tab_clicked)
-        self.tabs.tabMoved.connect(self._on_tab_moved)
+        self.tabs.tab_drop_reorder.connect(self._on_tab_reorder)
 
         self.new_btn = QToolButton()
         self.new_btn.setObjectName("tabBarBtnPlus")
@@ -292,7 +493,9 @@ class QuestWorkspace(QWidget):
         self.split_btn.setCheckable(True)
         self.split_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.split_btn.setAutoRaise(False)
-        self.split_btn.setToolTip("Дві вкладки поруч (як у Chrome). Тягніть межу, щоб змінити ширину.")
+        self.split_btn.setToolTip(
+            "Дві вкладки поруч (як у Chrome). Перетягніть вкладку на праве вікно або межу між ними."
+        )
         self.split_btn.clicked.connect(self._toggle_split)
 
         # Left edge flush with canvas; tab plaque tucks under the canvas.
@@ -316,6 +519,8 @@ class QuestWorkspace(QWidget):
         self.right_pane = _PaneFrame(1)
         self.left_pane.clicked.connect(self._set_active_pane)
         self.right_pane.clicked.connect(self._set_active_pane)
+        self.left_pane.session_dropped.connect(self._on_session_dropped)
+        self.right_pane.session_dropped.connect(self._on_session_dropped)
         self.pane_split.addWidget(self.left_pane)
         self.pane_split.addWidget(self.right_pane)
         self.right_pane.hide()
@@ -382,6 +587,13 @@ class QuestWorkspace(QWidget):
         self._order.append(sid)
         try:
             editor.set_game_project_root(root)
+        except Exception:
+            pass
+        try:
+            editor.set_locations_tree(
+                getattr(self.window, "locations_tree", None) or [],
+                getattr(self.window, "locations_by_id", None) or {},
+            )
         except Exception:
             pass
 
@@ -453,6 +665,9 @@ class QuestWorkspace(QWidget):
         target = self._active_pane if pane is None else pane
         if self._split:
             if target == 1:
+                if self._right_id == sid and self._active_pane == 1:
+                    self._sync_tab_selection()
+                    return
                 if self._left_id == sid:
                     # Swap panes if the other side already has it.
                     self._left_id, self._right_id = self._right_id, self._left_id
@@ -460,12 +675,18 @@ class QuestWorkspace(QWidget):
                     self._right_id = sid
                 self._active_pane = 1
             else:
+                if self._left_id == sid and self._active_pane == 0:
+                    self._sync_tab_selection()
+                    return
                 if self._right_id == sid:
                     self._left_id, self._right_id = self._right_id, self._left_id
                 else:
                     self._left_id = sid
                 self._active_pane = 0
         else:
+            if self._left_id == sid and self._active_pane == 0 and self._right_id is None:
+                self._sync_tab_selection()
+                return
             self._left_id = sid
             self._right_id = None
             self._active_pane = 0
@@ -592,7 +813,16 @@ class QuestWorkspace(QWidget):
             "npc": npc,
             "questPath": path,
             "mediaBase": session.media_base or "",
+            "locationsTree": list(getattr(self.window, "locations_tree", None) or []),
+            "locationsById": dict(getattr(self.window, "locations_by_id", None) or {}),
         }
+
+    def push_locations(self, tree: list, by_id: dict) -> None:
+        for session in self.sessions.values():
+            try:
+                session.editor.set_locations_tree(tree, by_id)
+            except Exception:
+                pass
 
     def _normalize_clipboard_media(self, session: QuestSession, payload: str) -> str:
         """Rewrite copied media paths; wrap with source meta for mirror paste."""
@@ -626,8 +856,14 @@ class QuestWorkspace(QWidget):
                     walk(item)
 
         walk(blocks)
+        ctx = self.quest_context(session)
         if source_meta is None:
-            source_meta = self.quest_context(session)
+            source_meta = ctx
+        elif isinstance(source_meta, dict):
+            # Fill blanks from the copying tab (JS context can miss relDoc).
+            for key in ("projectRoot", "relDoc", "npc", "questPath", "mediaBase"):
+                if not str(source_meta.get(key) or "").strip() and ctx.get(key):
+                    source_meta[key] = ctx[key]
         wrapped = {"blocks": blocks, "source": source_meta}
         try:
             return json.dumps(wrapped, ensure_ascii=False)
@@ -733,18 +969,22 @@ class QuestWorkspace(QWidget):
         self.active_changed.emit()
 
     def _relayout(self) -> None:
-        # Park every editor in the holder first.
-        for session in self.sessions.values():
-            if session.editor.parent() is not self._holder:
-                session.editor.setParent(self._holder)
-                session.editor.hide()
-
         left = self.sessions.get(self._left_id) if self._left_id is not None else None
         right = self.sessions.get(self._right_id) if self._split and self._right_id is not None else None
-        self.left_pane.set_editor(left.editor if left else None)
-        if self._split and right:
+        left_ed = left.editor if left else None
+        right_ed = right.editor if right else None
+
+        # Avoid reparenting every WebEngine view (very slow). Only clear a pane
+        # when the editor must move between panes or leave the layout.
+        if left_ed is not None and self.right_pane._editor is left_ed:
+            self.right_pane.set_editor(None)
+        if right_ed is not None and self.left_pane._editor is right_ed:
+            self.left_pane.set_editor(None)
+
+        self.left_pane.set_editor(left_ed)
+        if self._split and right_ed is not None:
             self.right_pane.show()
-            self.right_pane.set_editor(right.editor)
+            self.right_pane.set_editor(right_ed)
             total = max(self.pane_split.width(), 400)
             sizes = self.pane_split.sizes()
             if not sizes or sizes[1] == 0 or len(sizes) < 2:
@@ -752,6 +992,16 @@ class QuestWorkspace(QWidget):
         else:
             self.right_pane.set_editor(None)
             self.right_pane.hide()
+
+        # Park editors that are no longer in a pane (keep WebEngine warm).
+        shown = {id(left_ed), id(right_ed)}
+        for session in self.sessions.values():
+            ed = session.editor
+            if id(ed) in shown:
+                continue
+            if ed.parent() is not self._holder:
+                ed.setParent(self._holder)
+                ed.hide()
 
         self.left_pane.setProperty("activePane", self._active_pane == 0)
         self.right_pane.setProperty("activePane", self._split and self._active_pane == 1)
@@ -784,10 +1034,52 @@ class QuestWorkspace(QWidget):
             return
         self.close_session(int(sid))
 
-    def _on_tab_moved(self, _frm: int, _to: int) -> None:
+    def _on_tab_reorder(self, frm: int, to: int) -> None:
+        if frm == to or frm < 0 or to < 0:
+            return
+        self.tabs.blockSignals(True)
+        self.tabs.moveTab(frm, to)
+        self.tabs.blockSignals(False)
         order = []
         for i in range(self.tabs.count()):
             sid = self.tabs.tabData(i)
             if sid is not None:
                 order.append(int(sid))
         self._order = order
+
+    def _on_session_dropped(self, pane: int, sid: int, pos) -> None:
+        if sid not in self.sessions:
+            return
+        target = int(pane)
+        # Single canvas: drop on the right half opens / fills the second window.
+        if not self._split and target == 0 and pos is not None:
+            try:
+                if pos.x() >= int(self.left_pane.width() * 0.55):
+                    target = 1
+            except Exception:
+                pass
+        if not self._split and target == 1:
+            self._place_session_in_new_split(sid)
+            return
+        self.activate_session(sid, pane=target)
+
+    def _place_session_in_new_split(self, sid: int) -> None:
+        """Enable split and put the dragged quest into the right pane."""
+        if sid not in self.sessions:
+            return
+        if self._left_id == sid:
+            other = next((x for x in self._order if x != sid), None)
+            if other is None:
+                other = self.new_session(activate=False).sid
+            self._left_id = other
+        elif self._left_id is None:
+            other = next((x for x in self._order if x != sid), None)
+            self._left_id = other if other is not None else self.new_session(activate=False).sid
+        self._right_id = sid
+        self._split = True
+        self.split_btn.setChecked(True)
+        self.right_pane.show()
+        self._active_pane = 1
+        self._sync_tab_selection()
+        self._relayout()
+        self.active_changed.emit()

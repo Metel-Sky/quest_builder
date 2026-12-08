@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from quest_builder.models import MIME_MOVE, MIME_NEW
 from quest_builder.ui.dnd import qstr
+from quest_builder.ui.dnd_log import dnd_log
 
 MIME_PRESET_ORDER = "application/x-quest-preset-order"
 MIME_TOOL_ORDER = "application/x-quest-tool-order"
@@ -43,15 +44,25 @@ TOOLS = (
     ("q_owner", "owner", "Рядок owner: для quest.game.json"),
     ("q_id", "id", "Рядок id: квесту або кроку"),
     ("q_where", "Де", "Жовтий рядок місця"),
-    ("q_place", "Місце", "Жовтий рядок Місце: (кімната в грі)"),
+    ("q_place", "Місце", "Місце: дерево з docs/locations.json проєкту"),
     ("q_who", "Кого клікаємо", "Фіолетовий рядок"),
     ("q_premise", "Передумова", "Рядок умови перед кроком"),
     (
         "q_when",
-        "Коли",
-        "Дні тижня + будні/вихідні (як у шаблоні квесту)",
+        "Коли, день",
+        "Дні тижня + будні / вихідні / весь тиждень",
     ),
-    ("q_time", "Час", "Хвилини: крутілка 10–60 або … (своє) + ХВ"),
+    (
+        "q_when_time",
+        "Коли, час",
+        "Інтервал доби: з ГГ:ХХ до ГГ:ХХ (випадаючі списки)",
+    ),
+    ("q_time", "Час", "Хвилини тривалості: крутілка 10–60 або … (своє) + ХВ"),
+    (
+        "q_launch_hours",
+        "Години запуска",
+        "Час доби: дві комірки цифр з двокрапкою (ГГ:ХХ)",
+    ),
     (
         "q_action",
         "Дія",
@@ -84,6 +95,21 @@ TOOLS = (
     ("q_save", "Сейв", "Що записати в збереження"),
 )
 
+# NPC card field rows — same highlighting as Cherie card.
+NPC_CARD_TOOLS = (
+    ("npc_name", "Ім'я", "Червоний рядок Ім'я:"),
+    ("npc_activity", "Активність", "Рожевий діапазон · старт з (як Хтивість на Cherie)"),
+    ("npc_relationship", "Відносини", "Рожевий діапазон −300…+1000 · старт з"),
+    ("npc_behavior", "Поведінка", "Рожевий діапазон 0…1000 · старт з"),
+    ("npc_arousal", "Збудження", "Рожевий діапазон 0…+100 · старт з + нотатка"),
+    ("npc_occupation", "Діяльність у грі", "Фіолетовий рядок діяльності / професії"),
+    ("npc_age", "Вік", "Синій рядок Вік:"),
+    ("npc_gender", "Стать", "Рожевий рядок Стать:"),
+    ("npc_address", "Адреса", "Жовтий рядок Адреса: + дерево локацій"),
+    ("npc_items", "Наявні предмети", "Зелений випадаючий список (телефон, VIP, …)"),
+    ("npc_in_game", "Статус у грі", "Коричневий рядок статусу в грі"),
+)
+
 # kind → (label, tip)
 PRESET_CATALOG: dict[str, tuple[str, str]] = {
     "q_start": (
@@ -104,7 +130,7 @@ PRESET_CATALOG: dict[str, tuple[str, str]] = {
     ),
     "q_quest_template": (
         "Шаблон квесту",
-        "Порожній каркас: група Старт (owner/id/місце/передумова/коли/час), дві дії, кінець зі статами",
+        "Порожній каркас: група Старт (owner/місце/передумова/параметри/коли), дві дії, кінець зі статами",
     ),
     "q_media": (
         "Медіа",
@@ -128,7 +154,7 @@ PRESET_DEFAULT_COLORS: dict[str, tuple[str, str]] = {
 
 # kind → (label, tip) for anything that can sit in the preset list.
 TOOL_CATALOG: dict[str, tuple[str, str]] = {
-    kind: (label, tip) for kind, label, tip in TOOLS
+    kind: (label, tip) for kind, label, tip in (*TOOLS, *NPC_CARD_TOOLS)
 }
 
 # Kept for any old imports.
@@ -197,6 +223,10 @@ def _default_tool_order() -> list[str]:
     return [kind for kind, _label, _tip in TOOLS]
 
 
+def _default_npc_card_tool_order() -> list[str]:
+    return [kind for kind, _label, _tip in NPC_CARD_TOOLS]
+
+
 def load_tool_order() -> list[str]:
     raw = str(_preset_settings().value("tools/order") or "").strip()
     known = {kind for kind, _label, _tip in TOOLS}
@@ -215,8 +245,29 @@ def save_tool_order(order: list[str]) -> None:
     _preset_settings().setValue("tools/order", ";".join(clean))
 
 
+def load_npc_card_tool_order() -> list[str]:
+    raw = str(_preset_settings().value("tools/npc_card_order") or "").strip()
+    known = {kind for kind, _label, _tip in NPC_CARD_TOOLS}
+    if raw:
+        order = [k for k in raw.split(";") if k in known]
+        for kind in _default_npc_card_tool_order():
+            if kind not in order:
+                order.append(kind)
+        return order
+    return _default_npc_card_tool_order()
+
+
+def save_npc_card_tool_order(order: list[str]) -> None:
+    known = {kind for kind, _label, _tip in NPC_CARD_TOOLS}
+    clean = [k for k in order if k in known]
+    _preset_settings().setValue("tools/npc_card_order", ";".join(clean))
+
+
 def tool_meta(kind: str) -> tuple[str, str]:
     for item_kind, label, tip in TOOLS:
+        if item_kind == kind:
+            return label, tip
+    for item_kind, label, tip in NPC_CARD_TOOLS:
         if item_kind == kind:
             return label, tip
     return kind, ""
@@ -252,6 +303,8 @@ class ToolButton(QPushButton):
         drag = QDrag(self)
         mime = QMimeData()
         mime.setData(MIME_NEW, self.kind.encode("utf-8"))
+        # Chromium often hides custom MIME; text/plain keeps the HTML5 path alive.
+        mime.setText(f"quest-block:{self.kind}")
         if self._reorderable:
             mime.setData(MIME_TOOL_ORDER, self.kind.encode("utf-8"))
         drag.setMimeData(mime)
@@ -259,11 +312,13 @@ class ToolButton(QPushButton):
         drag.setPixmap(pixmap)
         drag.setHotSpot(QPoint(12, 12))
         self._press = None
-        drag.exec(
+        dnd_log(f"palette drag start kind={self.kind!r} class=ToolButton")
+        result = drag.exec(
             Qt.DropAction.CopyAction | Qt.DropAction.MoveAction
             if self._reorderable
             else Qt.DropAction.CopyAction
         )
+        dnd_log(f"palette drag end kind={self.kind!r} result={int(result)}")
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         clicked = (
@@ -330,13 +385,16 @@ class PresetButton(ToolButton):
         drag = QDrag(self)
         mime = QMimeData()
         mime.setData(MIME_NEW, self.kind.encode("utf-8"))
+        mime.setText(f"quest-block:{self.kind}")
         mime.setData(MIME_PRESET_ORDER, self.kind.encode("utf-8"))
         drag.setMimeData(mime)
         pixmap = self.grab().scaledToWidth(180, Qt.TransformationMode.SmoothTransformation)
         drag.setPixmap(pixmap)
         drag.setHotSpot(QPoint(12, 12))
         self._press = None
-        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction)
+        dnd_log(f"palette drag start kind={self.kind!r} class=PresetButton")
+        result = drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction)
+        dnd_log(f"palette drag end kind={self.kind!r} result={int(result)}")
 
     def _context_menu(self, pos: QPoint) -> None:
         menu = QMenu(self)
@@ -383,11 +441,22 @@ class PresetButton(ToolButton):
 class ToolGroup(QWidget):
     """Block tools list — drag inside the group to reorder (saved)."""
 
-    def __init__(self, title: str, tools, on_insert, *, open: bool = True) -> None:
+    def __init__(
+        self,
+        title: str,
+        tools,
+        on_insert,
+        *,
+        open: bool = True,
+        load_order=None,
+        save_order=None,
+    ) -> None:
         super().__init__()
         self._title = title
         self._open = open
         self._on_insert = on_insert
+        self._load_order = load_order or load_tool_order
+        self._save_order = save_order or save_tool_order
         self._catalog = {kind: (label, tip) for kind, label, tip in tools}
         mark = "▼" if open else "▶"
         self._header = QPushButton(f"{mark}  {title}")
@@ -402,7 +471,7 @@ class ToolGroup(QWidget):
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(2)
         self._buttons: dict[str, ToolButton] = {}
-        for kind in load_tool_order():
+        for kind in self._load_order():
             if kind not in self._catalog:
                 continue
             self._add_button(kind)
@@ -444,7 +513,7 @@ class ToolGroup(QWidget):
         return order
 
     def _persist_order(self) -> None:
-        save_tool_order(self._current_order())
+        self._save_order(self._current_order())
 
     def _reorder(self, source_kind: str, target_kind: str) -> None:
         if source_kind == target_kind or source_kind not in self._buttons:
@@ -709,6 +778,16 @@ class Palette(QWidget):
         tools_layout.addWidget(
             ToolGroup("БЛОКИ", TOOLS, self.insert_requested.emit, open=False)
         )
+        tools_layout.addWidget(
+            ToolGroup(
+                "Картка NPC",
+                NPC_CARD_TOOLS,
+                self.insert_requested.emit,
+                open=False,
+                load_order=load_npc_card_tool_order,
+                save_order=save_npc_card_tool_order,
+            )
+        )
         tools_layout.addWidget(PresetGroup(self.insert_requested.emit, open=True))
         tools_layout.addStretch(1)
 
@@ -751,6 +830,12 @@ class Palette(QWidget):
         self._delete_hint.installEventFilter(self)
         layout.addWidget(self._delete_hint)
 
+        # While a delete-drag is hot, poll cursor so highlight clears when
+        # the pointer leaves for the canvas (WebEngine often skips DragLeave).
+        self._hot_timer = QTimer(self)
+        self._hot_timer.setInterval(50)
+        self._hot_timer.timeout.connect(self._sync_hot)
+
     def _quiet(self, text: str) -> QPushButton:
         button = QPushButton(text)
         button.setObjectName("quiet")
@@ -762,6 +847,11 @@ class Palette(QWidget):
         self.style().unpolish(self)
         self.style().polish(self)
         self._delete_hint.setVisible(hot)
+        if hot:
+            if not self._hot_timer.isActive():
+                self._hot_timer.start()
+        else:
+            self._hot_timer.stop()
 
     def _accept_move(self, event) -> bool:
         ids = move_ids_from_mime(event.mimeData())
@@ -803,7 +893,7 @@ class Palette(QWidget):
                 self._set_hot(True)
                 return True
         elif et == QEvent.Type.DragLeave:
-            # Leave of a child may fire while still over the palette.
+            QTimer.singleShot(0, self._sync_hot)
             return False
         elif et == QEvent.Type.Drop:
             ids = move_ids_from_mime(event.mimeData())

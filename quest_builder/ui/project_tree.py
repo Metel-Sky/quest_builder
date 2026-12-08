@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QPainter
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QMouseEvent, QPainter
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
@@ -50,13 +50,21 @@ class _TreeRowDelegate(QStyledItemDelegate):
             | QStyle.StateFlag.State_MouseOver
             | QStyle.StateFlag.State_HasFocus
         )
+        # Folder rows use an item widget for the label/button — keep pill only.
         if selected or hovered:
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(self._SELECTED if selected else self._HOVER)
-            painter.drawRoundedRect(QRectF(opt.rect).adjusted(0.5, 0.5, -0.5, -0.5), self._RADIUS, self._RADIUS)
+            painter.drawRoundedRect(
+                QRectF(opt.rect).adjusted(0.5, 0.5, -0.5, -0.5),
+                self._RADIUS,
+                self._RADIUS,
+            )
             painter.restore()
+        # Folder/NPC rows use an item widget for the label/button — keep pill only.
+        if str(index.data(ROLE_KIND) or "") in ("folder", "npc"):
+            return
         widget = opt.widget
         style = widget.style() if widget is not None else None
         if style is not None:
@@ -65,8 +73,77 @@ class _TreeRowDelegate(QStyledItemDelegate):
             super().paint(painter, opt, index)
 
 
+class _FolderRowWidget(QWidget):
+    """Folder row with a real «+ квест» button (delegate paint-clicks are unreliable)."""
+
+    create_clicked = Signal()
+    open_folder = Signal()
+
+    def __init__(self, name: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("projectTreeFolderRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._selected = False
+        self._hover = False
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 1, 4, 4)
+        layout.setSpacing(6)
+
+        self.name_label = QLabel(name)
+        self.name_label.setObjectName("projectTreeFolderName")
+        self.name_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.name_label, 1)
+
+        self.btn = QToolButton()
+        self.btn.setObjectName("treeCreateQuestBtn")
+        self.btn.setText("+ квест")
+        self.btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn.setToolTip("Створити порожній квест у цій папці")
+        self.btn.clicked.connect(self.create_clicked.emit)
+        self.btn.hide()
+        layout.addWidget(self.btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_row_active(self, *, selected: bool = False, hovered: bool = False) -> None:
+        self._selected = bool(selected)
+        self._hover = bool(hovered)
+        self.btn.setVisible(self._selected or self._hover)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        # Select the tree row when clicking the name area (not only the button).
+        if event.button() == Qt.MouseButton.LeftButton:
+            tree = self.parentWidget()
+            while tree is not None and not isinstance(tree, QTreeWidget):
+                tree = tree.parentWidget()
+            if isinstance(tree, QTreeWidget):
+                for i in range(tree.topLevelItemCount()):
+                    item = tree.topLevelItem(i)
+                    if tree.itemWidget(item, 0) is self:
+                        tree.setCurrentItem(item)
+                        break
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            if not self.btn.isVisible() or not self.btn.geometry().contains(event.position().toPoint()):
+                self.open_folder.emit()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def enterEvent(self, event: QEvent) -> None:  # noqa: N802
+        self.set_row_active(selected=self._selected, hovered=True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+        self.set_row_active(selected=self._selected, hovered=False)
+        super().leaveEvent(event)
+
+
 class ProjectTree(QWidget):
     open_quest = Signal(str)  # absolute quest.json path
+    create_quest = Signal(str)  # absolute folder path → new empty quest for that NPC
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -123,6 +200,7 @@ class ProjectTree(QWidget):
         self.tree.setItemDelegate(_TreeRowDelegate(self.tree))
         self.tree.itemDoubleClicked.connect(self._on_double)
         self.tree.itemActivated.connect(self._on_double)
+        self.tree.currentItemChanged.connect(self._on_current_changed)
 
         self.hint = QLabel("Відкрий папку на кшталт Have_it_all Quests")
         self.hint.setObjectName("projectTreeHint")
@@ -196,6 +274,8 @@ class ProjectTree(QWidget):
             return
         if not path.is_dir():
             return
+        if self._cwd is not None and self._cwd.resolve() == path:
+            return
         if remember and self._cwd is not None and self._cwd != path:
             self._back.append(self._cwd)
             if len(self._back) > 40:
@@ -235,6 +315,9 @@ class ProjectTree(QWidget):
         name = name.strip()
         if not name or name in {".", ".."} or any(ch in name for ch in r'\/:*?"<>|'):
             QMessageBox.warning(self, "Створити папку", "Таку назву не можна використати.")
+            return
+        if name.casefold() in {"media", "page", "quests"}:
+            QMessageBox.warning(self, "Створити папку", f"Назва «{name}» зарезервована.")
             return
         target = self._cwd / name
         if target.exists():
@@ -350,6 +433,59 @@ class ProjectTree(QWidget):
         except OSError:
             pass
 
+    def _folder_row(self, item: QTreeWidgetItem | None) -> _FolderRowWidget | None:
+        if item is None:
+            return None
+        widget = self.tree.itemWidget(item, 0)
+        return widget if isinstance(widget, _FolderRowWidget) else None
+
+    def _sync_folder_buttons(self) -> None:
+        current = self.tree.currentItem()
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            row = self._folder_row(item)
+            if row is None:
+                continue
+            row.set_row_active(selected=item is current, hovered=row._hover)
+
+    def _on_current_changed(
+        self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None
+    ) -> None:
+        del _previous
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            row = self._folder_row(item)
+            if row is None:
+                continue
+            row.set_row_active(selected=item is current, hovered=row._hover and item is not current)
+
+    def _npc_folder_from_quest(self, quest_path: str | Path) -> Path:
+        folder = Path(quest_path).resolve().parent
+        if folder.name.casefold() == "page":
+            folder = folder.parent
+        return folder
+
+    def _attach_folder_row(
+        self,
+        item: QTreeWidgetItem,
+        name: str,
+        folder_path: str,
+        *,
+        kind: str = "folder",
+        quest_path: str = "",
+    ) -> None:
+        row = _FolderRowWidget(name)
+        if kind == "npc":
+            row.btn.setToolTip("Створити ще один квест у цій папці персонажа")
+        row.create_clicked.connect(lambda p=folder_path: self.create_quest.emit(p))
+        if kind == "npc" and quest_path:
+            row.open_folder.connect(lambda p=quest_path: self.open_quest.emit(p))
+        else:
+            row.open_folder.connect(lambda p=folder_path: self.go(Path(p)))
+        item.setText(0, "")  # label lives in the widget
+        item.setSizeHint(0, QSize(0, 28))
+        self.tree.setItemWidget(item, 0, row)
+
     def _rebuild_list(self, children_fp: tuple | None = None) -> None:
         if not self._root or not self._cwd:
             self._apply_empty()
@@ -380,11 +516,23 @@ class ProjectTree(QWidget):
             item.setData(0, ROLE_PATH, path)
             item.setToolTip(0, path)
             self.tree.addTopLevelItem(item)
+            if kind == "folder":
+                self._attach_folder_row(item, name, path, kind="folder")
+            elif kind == "npc":
+                folder = self._npc_folder_from_quest(path)
+                self._attach_folder_row(
+                    item,
+                    name,
+                    str(folder.resolve()),
+                    kind="npc",
+                    quest_path=path,
+                )
 
         if not children_fp:
             self.hint.setText("У папці немає підпапок")
             self.hint.show()
         self._sync_nav()
+        self._sync_folder_buttons()
 
     def highlight_quest(self, quest_path: str) -> None:
         if not quest_path or not self._root:
@@ -399,13 +547,32 @@ class ProjectTree(QWidget):
         except ValueError:
             return
         parent = npc_dir.parent if npc_dir != self._root else self._root
-        self.go(parent, remember=True)
+        # Same folder already listed — only update selection (go() rebuilds the tree).
+        if self._cwd is None or self._cwd.resolve() != parent.resolve():
+            self.go(parent, remember=True)
         for i in range(self.tree.topLevelItemCount()):
             item = self.tree.topLevelItem(i)
             if str(item.data(0, ROLE_PATH) or "") == str(target):
                 self.tree.setCurrentItem(item)
                 return
-            if item.data(0, ROLE_KIND) == "folder" and str(item.data(0, ROLE_PATH) or "") == str(npc_dir):
+            # npc.json or legacy quest → select the NPC row by folder
+            kind = item.data(0, ROLE_KIND)
+            item_path = str(item.data(0, ROLE_PATH) or "")
+            if kind == "npc":
+                try:
+                    row_npc = Path(item_path)
+                    if row_npc.name.casefold() == "npc.json":
+                        row_npc = row_npc.parent
+                    elif row_npc.parent.name.casefold() == "page":
+                        row_npc = row_npc.parent.parent
+                    else:
+                        row_npc = row_npc.parent
+                    if row_npc.resolve() == npc_dir.resolve():
+                        self.tree.setCurrentItem(item)
+                        return
+                except OSError:
+                    pass
+            if kind == "folder" and item_path == str(npc_dir):
                 self.tree.setCurrentItem(item)
                 return
 

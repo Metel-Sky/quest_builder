@@ -384,6 +384,9 @@ class FileBrowser(QWidget):
         if not path.is_dir():
             self.message.emit("Немає такої папки")
             return
+        # Tab switches often re-point at the same media folder — skip the rescan.
+        if self.current is not None and Path(os.path.abspath(self.current)) == path:
+            return
         if remember and self.current != path:
             self._back.append(self.current)
             if len(self._back) > 40:

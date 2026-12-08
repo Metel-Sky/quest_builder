@@ -485,6 +485,29 @@ def _columns_md(block: Block, refs: dict[str, MediaRef]) -> str:
     return f"<div class='cols'>{cells}</div>"
 
 
+def _table_md(block: Block) -> str:
+    try:
+        data = json.loads(block.markdown or "{}")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        data = {}
+    headers = [str(h or "") for h in (data.get("headers") or [])][:5]
+    while len(headers) < 5:
+        headers.append("")
+    rows = data.get("rows") or []
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for raw in rows:
+        cells = [str(c or "").replace("\n", " ") for c in (raw or [])][:5]
+        while len(cells) < 5:
+            cells.append("")
+        if not any(cells):
+            continue
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) if len(lines) > 2 else ""
+
+
 def _local_path(path: str, refs: dict[str, MediaRef]) -> str:
     ref = refs.get(path)
     if ref is not None and ref.rel and not ref.missing:
@@ -553,6 +576,8 @@ def _block_md(block: Block, refs: dict[str, MediaRef]) -> str:
         return f"```\n{block.text.rstrip()}\n```"
     if block.type == "columns":
         return _columns_md(block, refs)
+    if block.type == "table":
+        return _table_md(block)
     if block.type == "banner":
         nested = _blocks_md(block.children, refs).strip()
         if not nested:
@@ -699,6 +724,9 @@ def _block_html(block: Block, refs: dict[str, MediaRef]) -> str:
         if not any(cell != "<div></div>" for cell in cells):
             return ""
         return f"<div class='cols'>{''.join(cells)}</div>"
+    if block.type == "table":
+        md = _table_md(block)
+        return _md_to_html(md) if md else ""
     if block.type == "banner":
         nested = _blocks_html(block.children, refs)
         if not nested.strip():
@@ -1019,13 +1047,25 @@ def assemble(
     parent: Path,
     progress: Progress = None,
     media_base: str = "",
+    *,
+    destination: Path | None = None,
 ) -> Path:
-    """Create `<parent>/<quest name>/` with the page, markdown, and media copies."""
+    """Create a quest package with page/, markdown, and media copies.
+
+    Default: ``<parent>/<quest name>/``.
+    If ``destination`` is set (e.g. the NPC/owner folder), assemble straight there.
+    """
     parent = Path(parent)
-    if not parent.is_dir():
-        raise OSError(f"Немає папки: {parent}")
-    folder_name = safe_folder_name(doc.title)
-    destination = parent / folder_name
+    if destination is not None:
+        destination = Path(destination)
+        destination.mkdir(parents=True, exist_ok=True)
+        if not destination.is_dir():
+            raise OSError(f"Немає папки: {destination}")
+    else:
+        if not parent.is_dir():
+            raise OSError(f"Немає папки: {parent}")
+        folder_name = safe_folder_name(doc.title)
+        destination = parent / folder_name
     _say(progress, "Збираю файли")
     staging = Path(tempfile.mkdtemp(prefix="questbuild_"))
     try:

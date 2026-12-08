@@ -1,0 +1,425 @@
+{
+  "Вулиця Шевченка": {
+    "id": "shevchenko",
+    "Вулиця Шевченка": {
+      "id": "street.block",
+      "Вулиця Шевченка": "street.front",
+      "Дім": {
+        "id": "home.gg_house",
+        "Коридор": "home.corridor",
+        "Моя кімната": "home.room_gg",
+        "Кухня": "home.kitchen",
+        "Ванна": "home.bathroom",
+        "Спальня Корі": "home.bedroom",
+        "Кімната Пайпер": "home.room1",
+        "Кімната Ельзи": "home.room2",
+        "Зал": "home.hall",
+        "Двір": "home.yard",
+        "Підвал": "home.basement"
+      },
+      "Дім Sem": {
+        "id": "street.sem_house",
+        "Коридор": "street.sem.corridor",
+        "Кухня": "street.sem.kitchen",
+        "Зал": "street.sem.hall",
+        "Ванна": "street.sem.bathroom",
+        "Спальня": "street.sem.bedroom",
+        "Кімната один": "street.sem.room1",
+        "Кімната два": "street.sem.room2",
+        "Гостинна": "street.sem.lounge",
+        "Басейн": "street.sem.pool",
+        "Сауна": "street.sem.sauna"
+      },
+      "Дім Alexis": {
+        "id": "street.alexis_house",
+        "Коридор": "street.alexis.corridor",
+        "Кухня": "street.alexis.kitchen",
+        "Зал": "street.alexis.hall",
+        "Ванна": "street.alexis.bathroom",
+        "Спальня": "street.alexis.bedroom",
+        "Кімната один": "street.alexis.room1",
+        "Кімната два": "street.alexis.room2"
+      },
+      "Дім Nikki": {
+        "id": "street.nikki_house",
+        "Коридор": "street.nikki.corridor",
+        "Кухня": "street.nikki.kitchen",
+        "Зал": "street.nikki.hall",
+        "Ванна": "street.nikki.bathroom",
+        "Спальня": "street.nikki.bedroom",
+        "Кімната один": "street.nikki.room1",
+        "Кімната два": "street.nikki.room2"
+      },
+      "Дім Piter": {
+        "id": "street.piter_house",
+        "Коридор": "street.piter.corridor",
+        "Кухня": "street.piter.kitchen",
+        "Зал": "street.piter.hall",
+        "Ванна": "street.piter.bathroom",
+        "Спальня": "street.piter.bedroom",
+        "Кімната один": "street.piter.room1",
+        "Кімната два": "street.piter.room2"
+      }
+    }
+  },
+  "Коледж": {
+    "id": "college",
+    "Коледж": {
+      "id": "college.campus",
+      "Хол": "college.hall",
+      "Кабінет 1": "college.english",
+      "Кабінет 2": "college.math",
+      "Аудиторія": "college.history",
+      "Коридор": "college.corridor",
+      "Кабінет декана": "college.director",
+      "Бібліотека": "college.library",
+      "Спортзал": "college.gym",
+      "Двір коледжу": "college.yard",
+      "Туалет": "college.toilet"
+    }
+  },
+  "Місто": {
+    "id": "city",
+    "Місто": {
+      "id": "city.center",
+      "Місто": "city.center",
+      "Бізнес-центр": {
+        "id": "city.bc",
+        "Бізнес-центр": "city.bc",
+        "Логістична компанія": {
+          "id": "city.bc.logistics",
+          "Логістична компанія": "city.bc.logistics",
+          "Офіс мами": "city.bc.logistics.mom",
+          "Кабінет шефа": "city.bc.logistics.boss"
+        },
+        "Gleam Team": {
+          "id": "city.bc.gleam",
+          "Gleam Team": "city.bc.gleam",
+          "Проєкти": "city.bc.gleam.projects",
+          "Кабінет": "city.bc.gleam.cabinet"
+        },
+        "Колл-центр": {
+          "id": "city.bc.call",
+          "Колл-центр": "city.bc.call",
+          "Зал операторів": "city.bc.call.operators",
+          "Кабінет шефа": "city.bc.call.boss"
+        },
+        "Офіс Rockefeller": {
+          "id": "city.bc.rockefeller",
+          "Офіс Rockefeller": "city.bc.rockefeller",
+          "Приймальня": "city.bc.rockefeller.reception",
+          "Офіс Рокфеллера": "city.bc.rockefeller.cabinet"
+        }
+      },
+      "ТРЦ": {
+        "id": "city.mall",
+        "ТРЦ": "city.mall",
+        "Магазин": {
+          "id": "city.mall.shop",
+          "Магазин": "city.mall.shop"
+        },
+        "Аптека": {
+          "id": "city.mall.pharmacy",
+          "Аптека": "city.mall.pharmacy"
+        },
+        "Магазин подарунків": {
+          "id": "city.mall.gift",
+          "Магазин подарунків": "city.mall.gift",
+          "Офіс Cherie": "city.mall.gift.office",
+          "Склад": "city.mall.gift.warehouse"
+        },
+        "Секс-шоп": {
+          "id": "city.mall.sex",
+          "Секс-шоп": "city.mall.sex"
+        },
+        "Магазин електроніки": {
+          "id": "city.mall.electronics",
+          "Магазин електроніки": "city.mall.electronics"
+        },
+        "VIP тренажерний зал": {
+          "id": "city.gym",
+          "VIP тренажерний зал": "city.gym",
+          "Рецепція": "city.gym.reception",
+          "Зал": "city.gym.hall",
+          "Боротьба": "city.gym.wrestling",
+          "Спа": "city.gym.spa",
+          "Сауна": "city.gym.sauna",
+          "Масаж": "city.gym.massage"
+        }
+      },
+      "Автосалон": {
+        "id": "city.cars",
+        "Автосалон": "city.cars",
+        "Офіс Даніели": "city.cars.showroom",
+        "Майстерня": "city.cars.workshop"
+      },
+      "Парк": {
+        "id": "city.park",
+        "Парк": "city.park",
+        "Кафе": "city.park.cafe",
+        "Ресторан": {
+          "id": "city.mall.restaurant",
+          "Ресторан": "city.mall.restaurant",
+          "Зал": "city.mall.restaurant.hall",
+          "VIP": "city.mall.restaurant.vip"
+        }
+      },
+      "Елітний ЖК": {
+        "id": "city.elite",
+        "Елітний ЖК": "city.elite",
+        "Квартира один": {
+          "id": "city.elite.apt1",
+          "Квартира один": "city.elite.apt1",
+          "Кухня": "city.elite.apt1.kitchen",
+          "Ванна": "city.elite.apt1.bathroom",
+          "Зал": "city.elite.apt1.hall",
+          "Спальня": "city.elite.apt1.bedroom",
+          "Кімната один": "city.elite.apt1.room1",
+          "Тераса": "city.elite.apt1.terrace"
+        },
+        "Квартира два": {
+          "id": "city.elite.apt2",
+          "Квартира два": "city.elite.apt2",
+          "Кухня": "city.elite.apt2.kitchen",
+          "Ванна": "city.elite.apt2.bathroom",
+          "Зал": "city.elite.apt2.hall",
+          "Спальня": "city.elite.apt2.bedroom",
+          "Кімната один": "city.elite.apt2.room1",
+          "Тераса": "city.elite.apt2.terrace"
+        },
+        "Квартира три": {
+          "id": "city.elite.apt3",
+          "Квартира три": "city.elite.apt3",
+          "Кухня": "city.elite.apt3.kitchen",
+          "Ванна": "city.elite.apt3.bathroom",
+          "Зал": "city.elite.apt3.hall",
+          "Спальня": "city.elite.apt3.bedroom",
+          "Кімната один": "city.elite.apt3.room1",
+          "Тераса": "city.elite.apt3.terrace"
+        },
+        "Квартира чотири": {
+          "id": "city.elite.apt4",
+          "Квартира чотири": "city.elite.apt4",
+          "Кухня": "city.elite.apt4.kitchen",
+          "Ванна": "city.elite.apt4.bathroom",
+          "Зал": "city.elite.apt4.hall",
+          "Спальня": "city.elite.apt4.bedroom",
+          "Кімната один": "city.elite.apt4.room1",
+          "Сауна": "city.elite.apt4.sauna"
+        },
+        "Квартира п'ять": {
+          "id": "city.elite.apt5",
+          "Квартира п'ять": "city.elite.apt5",
+          "Кухня": "city.elite.apt5.kitchen",
+          "Ванна": "city.elite.apt5.bathroom",
+          "Зал": "city.elite.apt5.hall",
+          "Спальня": "city.elite.apt5.bedroom",
+          "Кімната один": "city.elite.apt5.room1",
+          "Басейн": "city.elite.apt5.pool"
+        },
+        "Квартира шість": {
+          "id": "city.elite.apt6",
+          "Квартира шість": "city.elite.apt6",
+          "Кухня": "city.elite.apt6.kitchen",
+          "Ванна": "city.elite.apt6.bathroom",
+          "Зал": "city.elite.apt6.hall",
+          "Спальня": "city.elite.apt6.bedroom",
+          "Кімната один": "city.elite.apt6.room1",
+          "Офіс": "city.elite.apt6.office"
+        }
+      },
+      "Клуб": {
+        "id": "city.club",
+        "Клуб": "city.club",
+        "Бар": "city.club.bar",
+        "Туалет": "city.club.toilet"
+      }
+    }
+  },
+  "Бідний район": {
+    "id": "poor_district",
+    "Бідний район": {
+      "id": "poor.center",
+      "Бідний район": "poor.center",
+      "Качалка": {
+        "id": "poor.gym",
+        "Качалка": "poor.gym"
+      },
+      "Магазин": {
+        "id": "poor.shop",
+        "Магазин": "poor.shop"
+      },
+      "Темний провулок": {
+        "id": "poor.alley",
+        "Темний провулок": "poor.alley"
+      },
+      "Готель": {
+        "id": "poor.hotel",
+        "Готель": "poor.hotel"
+      },
+      "Стриптиз-клуб": {
+        "id": "poor.strip",
+        "Стриптиз-клуб": "poor.strip",
+        "VIP зал": "poor.strip.vip",
+        "Туалет": "poor.strip.toilet"
+      },
+      "Спальні будинки": {
+        "id": "poor.houses",
+        "Спальні будинки": "poor.houses",
+        "Бандери 1": {
+          "id": "poor.houses.h1",
+          "Бандери 1": "poor.houses.h1",
+          "Квартира один": {
+            "id": "poor.houses.h1.apt1",
+            "Квартира один": "poor.houses.h1.apt1",
+            "Кухня": "poor.houses.h1.apt1.kitchen",
+            "Ванна": "poor.houses.h1.apt1.bathroom",
+            "Зал": "poor.houses.h1.apt1.hall",
+            "Спальня": "poor.houses.h1.apt1.bedroom"
+          },
+          "Квартира два": {
+            "id": "poor.houses.h1.apt2",
+            "Квартира два": "poor.houses.h1.apt2",
+            "Кухня": "poor.houses.h1.apt2.kitchen",
+            "Ванна": "poor.houses.h1.apt2.bathroom",
+            "Зал": "poor.houses.h1.apt2.hall",
+            "Спальня": "poor.houses.h1.apt2.bedroom"
+          },
+          "Квартира три": {
+            "id": "poor.houses.h1.apt3",
+            "Квартира три": "poor.houses.h1.apt3",
+            "Кухня": "poor.houses.h1.apt3.kitchen",
+            "Ванна": "poor.houses.h1.apt3.bathroom",
+            "Зал": "poor.houses.h1.apt3.hall",
+            "Спальня": "poor.houses.h1.apt3.bedroom"
+          },
+          "Квартира чотири": {
+            "id": "poor.houses.h1.apt4",
+            "Квартира чотири": "poor.houses.h1.apt4",
+            "Кухня": "poor.houses.h1.apt4.kitchen",
+            "Ванна": "poor.houses.h1.apt4.bathroom",
+            "Зал": "poor.houses.h1.apt4.hall",
+            "Спальня": "poor.houses.h1.apt4.bedroom"
+          }
+        },
+        "Бандери 2": {
+          "id": "poor.houses.h2",
+          "Бандери 2": "poor.houses.h2",
+          "Квартира один": {
+            "id": "poor.houses.h2.apt1",
+            "Квартира один": "poor.houses.h2.apt1",
+            "Кухня": "poor.houses.h2.apt1.kitchen",
+            "Ванна": "poor.houses.h2.apt1.bathroom",
+            "Зал": "poor.houses.h2.apt1.hall",
+            "Спальня": "poor.houses.h2.apt1.bedroom"
+          },
+          "Квартира два": {
+            "id": "poor.houses.h2.apt2",
+            "Квартира два": "poor.houses.h2.apt2",
+            "Кухня": "poor.houses.h2.apt2.kitchen",
+            "Ванна": "poor.houses.h2.apt2.bathroom",
+            "Зал": "poor.houses.h2.apt2.hall",
+            "Спальня": "poor.houses.h2.apt2.bedroom"
+          },
+          "Квартира три": {
+            "id": "poor.houses.h2.apt3",
+            "Квартира три": "poor.houses.h2.apt3",
+            "Кухня": "poor.houses.h2.apt3.kitchen",
+            "Ванна": "poor.houses.h2.apt3.bathroom",
+            "Кімната один": "poor.houses.h2.apt3.room1",
+            "Спальня": "poor.houses.h2.apt3.bedroom"
+          },
+          "Квартира чотири": {
+            "id": "poor.houses.h2.apt4",
+            "Квартира чотири": "poor.houses.h2.apt4",
+            "Кухня": "poor.houses.h2.apt4.kitchen",
+            "Ванна": "poor.houses.h2.apt4.bathroom",
+            "Зал": "poor.houses.h2.apt4.hall",
+            "Спальня": "poor.houses.h2.apt4.bedroom"
+          }
+        }
+      }
+    }
+  },
+  "Багатий район": {
+    "id": "rich_district",
+    "Багатий район": {
+      "id": "rich.center",
+      "Багатий район": "rich.center",
+      "Дім декана": {
+        "id": "rich.dean",
+        "Будинок": "rich.dean",
+        "Кухня": "rich.dean.kitchen",
+        "Ванна": "rich.dean.bathroom",
+        "Зал": "rich.dean.hall",
+        "Спальня": "rich.dean.bedroom",
+        "Двір": "rich.dean.yard",
+        "Кімната один": "rich.dean.room1"
+      },
+      "Дім Shalina": {
+        "id": "rich.shalina",
+        "Будинок": "rich.shalina",
+        "Кухня": "rich.shalina.kitchen",
+        "Ванна": "rich.shalina.bathroom",
+        "Зал": "rich.shalina.hall",
+        "Спальня": "rich.shalina.bedroom",
+        "Кімната один": "rich.shalina.room1",
+        "Кімната два": "rich.shalina.room2"
+      },
+      "Дім Лексі": {
+        "id": "rich.empty",
+        "Будинок": "rich.empty",
+        "Кухня": "rich.empty.kitchen",
+        "Ванна": "rich.empty.bathroom",
+        "Зал": "rich.empty.hall",
+        "Спальня": "rich.empty.bedroom",
+        "Кімната один": "rich.empty.room1",
+        "Кімната два": "rich.empty.room2"
+      },
+      "Дім Pablo": {
+        "id": "rich.pablo",
+        "Будинок": "rich.pablo",
+        "Кухня": "rich.pablo.kitchen",
+        "Ванна": "rich.pablo.bathroom",
+        "Зал": "rich.pablo.hall",
+        "Спальня": "rich.pablo.bedroom",
+        "Кімната один": "rich.pablo.room1",
+        "Кімната два": "rich.pablo.room2"
+      },
+      "Дім Cherie": {
+        "id": "rich.cherie",
+        "Будинок": "rich.cherie",
+        "Кухня": "rich.cherie.kitchen",
+        "Ванна": "rich.cherie.bathroom",
+        "Зал": "rich.cherie.hall",
+        "Спальня": "rich.cherie.bedroom",
+        "Кімната один": "rich.cherie.room1",
+        "Кімната два": "rich.cherie.room2"
+      },
+      "Дім Artur": {
+        "id": "rich.artur",
+        "Будинок": "rich.artur",
+        "Кухня": "rich.artur.kitchen",
+        "Ванна": "rich.artur.bathroom",
+        "Зал": "rich.artur.hall",
+        "Спальня": "rich.artur.bedroom",
+        "Кімната один": "rich.artur.room1",
+        "Кімната два": "rich.artur.room2"
+      }
+    }
+  },
+  "Набережна": {
+    "id": "promenade",
+    "Набережна": {
+      "id": "promenade.center",
+      "Набережна": {
+        "id": "promenade.walk",
+        "Набережна": "promenade.walk"
+      },
+      "Пляж": {
+        "id": "promenade.beach",
+        "Пляж": "promenade.beach"
+      }
+    }
+  }
+}

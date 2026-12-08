@@ -281,7 +281,8 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(step["where"], "cab")
             self.assertEqual(step["when"]["weekdays"], True)
             self.assertEqual(step["when"]["from"], "10:00")
-            self.assertEqual(step["when"]["to"], "18:00")
+            # Round end hour (18:00) exports as previous minute.
+            self.assertEqual(step["when"]["to"], "17:59")
             self.assertEqual(step["when"]["npcPresent"], "lisa")
             self.assertEqual(step["requires"], ["met_lisa", "flag_a"])
             self.assertEqual(step["dialog"]["uk"], "Привіт, це Ліза.")
@@ -321,6 +322,33 @@ class ExportTests(unittest.TestCase):
         self.assertNotEqual(block.items[0].blocks[0].id, "inner")
         self.assertFalse(_nested(Path("/a/file.webm"), Path("/a")))
         self.assertTrue(_nested(Path("/a/folder"), Path("/a/folder/inside")))
+
+    def test_drive_mirror_keeps_project_relative_path(self) -> None:
+        from quest_builder.ui.main_window import drive_mirror_destination
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "Have_it_all Quests"
+            local_quest = project / "акти" / "день 1" / "Мій квест"
+            project.mkdir(parents=True)
+            local_quest.mkdir(parents=True)
+            drive = root / "My Drive"
+            drive.mkdir()
+
+            dest = drive_mirror_destination(local_quest, project, drive)
+            self.assertEqual(
+                dest,
+                (drive / "Have_it_all Quests" / "акти" / "день 1" / "Мій квест").resolve(),
+            )
+
+            # User already pointed Drive root at the project-named folder.
+            drive_project = drive / "Have_it_all Quests"
+            drive_project.mkdir()
+            dest2 = drive_mirror_destination(local_quest, project, drive_project)
+            self.assertEqual(
+                dest2,
+                (drive_project / "акти" / "день 1" / "Мій квест").resolve(),
+            )
 
 
 if __name__ == "__main__":

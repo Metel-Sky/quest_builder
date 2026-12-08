@@ -94,14 +94,29 @@ def _after_label(text: str, *labels: str) -> str:
     return raw
 
 
+def _place_id_from_markdown(text: str, *labels: str) -> str:
+    """Prefer data-place-id from the location picker; fall back to plain text."""
+    hit = re.search(r'data-place-id="([^"]*)"', text or "", re.I)
+    if hit:
+        pid = (hit.group(1) or "").strip()
+        if pid:
+            return pid
+    body = _after_label(text, *labels)
+    return body.split()[0] if body else ""
+
+
 def _label_key(text: str) -> str:
     raw = _plain(text).lower()
+    # Longer «коли, …» keys must win over bare «коли».
     for key in (
         "діалог",
         "кнопки",
         "кнопка",
         "місце",
         "де",
+        "коли, день",
+        "коли, час",
+        "коли спрацьовує",
         "коли",
         "передумова",
         "змінні",
@@ -119,7 +134,6 @@ def _label_key(text: str) -> str:
         "start trigger",
         "entry conditions",
         "кого клікаємо",
-        "коли спрацьовує",
     ):
         if raw.startswith(key):
             return key
@@ -178,9 +192,59 @@ def _parse_requires(text: str) -> list[str]:
 _DAY_IDS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
+def _fmt_hhmm(hour: int, minute: int) -> str:
+    return f"{int(hour):02d}:{int(minute):02d}"
+
+
+def _export_end_time(hour: int, minute: int) -> str:
+    """Round «до HH:00» becomes previous minute (18:00 → 17:59)."""
+    hour = max(0, min(24, int(hour)))
+    minute = max(0, min(59, int(minute)))
+    if minute == 0:
+        if hour <= 0:
+            return "00:00"
+        return _fmt_hhmm(hour - 1, 59)
+    if hour >= 24:
+        return "23:59"
+    return _fmt_hhmm(hour, minute)
+
+
+def _parse_clock_range_widget(raw_html: str) -> dict:
+    """Read qb-clock-range data-from/to-h/m attrs into when.from / when.to."""
+    host = re.search(
+        r'<span[^>]*class="[^"]*qb-clock-range[^"]*"[^>]*>',
+        raw_html or "",
+        re.I,
+    )
+    chunk = host.group(0) if host else (raw_html or "")
+
+    def _num(attr: str) -> int | None:
+        hit = re.search(rf'data-{attr}="(\d{{1,2}})"', chunk, re.I)
+        if not hit or hit.group(1) == "":
+            return None
+        try:
+            return int(hit.group(1))
+        except ValueError:
+            return None
+
+    fh, fm = _num("from-h"), _num("from-m")
+    th, tm = _num("to-h"), _num("to-m")
+    out: dict = {}
+    if fh is not None and fm is not None:
+        out["from"] = _fmt_hhmm(min(fh, 24), min(fm, 55))
+    if th is not None and tm is not None:
+        out["to"] = _export_end_time(th, tm)
+    return out
+
+
 def _parse_when(text: str) -> dict | None:
     raw_html = text or ""
-    body = _after_label(text, "Коли:", "Коли спрацьовує:")
+    body = _after_label(
+        text,
+        "Коли, день:",
+        "Коли:",
+        "Коли спрацьовує:",
+    )
     result: dict = {}
     days_hit = re.search(
         r'class="[^"]*qb-days[^"]*"[^>]*data-selected="([^"]*)"',
@@ -200,12 +264,18 @@ def _parse_when(text: str) -> dict | None:
         raw_html,
         re.I,
     ) or re.search(
-        r'data-value="(weekdays|weekends)"[^>]*class="[^"]*qb-period[^"]*"',
+        r'data-value="(weekdays|weekends|all_week)"[^>]*class="[^"]*qb-period[^"]*"',
         raw_html,
         re.I,
     )
-    if period_hit and period_hit.group(1) in ("weekdays", "weekends"):
-        result[period_hit.group(1)] = True
+    period_val = (period_hit.group(1) if period_hit else "").strip().lower()
+    if period_val == "weekdays":
+        result["weekdays"] = True
+    elif period_val == "weekends":
+        result["weekends"] = True
+    elif period_val in ("all_week", "allweek", "week"):
+        result["weekdays"] = True
+        result["weekends"] = True
     if not body and not result:
         return None
     low = (body or "").lower()
@@ -213,10 +283,18 @@ def _parse_when(text: str) -> dict | None:
         result["weekdays"] = True
     if "weekend" in low or "вихідн" in low:
         result["weekends"] = True
+    if "весь тижд" in low or "all week" in low or "all_week" in low:
+        result["weekdays"] = True
+        result["weekends"] = True
     rng = _TIME_RANGE.search(body or "")
     if rng:
         result["from"] = rng.group("from")
-        result["to"] = rng.group("to")
+        # Plain text ranges also honour the round-hour end rule.
+        try:
+            th_s, tm_s = rng.group("to").split(":")
+            result["to"] = _export_end_time(int(th_s), int(tm_s))
+        except ValueError:
+            result["to"] = rng.group("to")
     npc = _NPC.search(body or "")
     if npc:
         result["npcPresent"] = npc.group(1).lower()
@@ -227,13 +305,47 @@ def _parse_when(text: str) -> dict | None:
         leftover = leftover.replace(rng.group(0), " ")
     if npc:
         leftover = leftover.replace(npc.group(0), " ")
-    leftover = re.sub(r"(?i)weekdays?|weekends?|будні|вихідні", " ", leftover)
+    leftover = re.sub(
+        r"(?i)weekdays?|weekends?|all_?week|будні|вихідні|весь\s+тиждень",
+        " ",
+        leftover,
+    )
     leftover = _TAG.sub(" ", leftover)
     leftover = _WS.sub(" ", leftover).strip(" ,;")
     if leftover and "raw" not in result:
         if re.search(r"[a-zA-Zа-яА-ЯіІїЇєЄ0-9]", leftover):
             result["note"] = leftover
     return result
+
+
+def _parse_when_clock(text: str) -> dict | None:
+    """Коли, час: widget or plain з HH:MM до HH:MM."""
+    raw_html = text or ""
+    result = _parse_clock_range_widget(raw_html)
+    if result:
+        return result
+    body = _after_label(text, "Коли, час:", "Коли час:")
+    if not body:
+        return None
+    # з 10:00 до 18:00
+    hit = re.search(
+        r"(?i)з\s*(\d{1,2}):(\d{2})\s*до\s*(\d{1,2}):(\d{2})",
+        body,
+    )
+    if hit:
+        return {
+            "from": _fmt_hhmm(int(hit.group(1)), int(hit.group(2))),
+            "to": _export_end_time(int(hit.group(3)), int(hit.group(4))),
+        }
+    rng = _TIME_RANGE.search(body)
+    if rng:
+        try:
+            th_s, tm_s = rng.group("to").split(":")
+            to_val = _export_end_time(int(th_s), int(tm_s))
+        except ValueError:
+            to_val = rng.group("to")
+        return {"from": rng.group("from"), "to": to_val}
+    return None
 
 
 def _parse_minutes(text: str) -> int | None:
@@ -500,13 +612,17 @@ def _collect_step_meta(children: list[Block]) -> dict:
     for child in _iter_meta_text(children):
         key = _label_key(child.markdown)
         if key in ("місце", "де"):
-            where = _after_label(child.markdown, "Місце:", "Де:")
+            where = _place_id_from_markdown(child.markdown, "Місце:", "Де:")
             if where:
-                meta["where"] = where.split()[0]
-        elif key == "коли" or key == "коли спрацьовує":
+                meta["where"] = where
+        elif key in ("коли", "коли, день", "коли спрацьовує"):
             when = _parse_when(child.markdown)
             if when:
-                meta["when"] = when
+                meta["when"] = {**meta.get("when", {}), **when}
+        elif key == "коли, час":
+            clock = _parse_when_clock(child.markdown)
+            if clock:
+                meta["when"] = {**meta.get("when", {}), **clock}
         elif key in (
             "передумова",
             "змінні",
@@ -551,9 +667,9 @@ def _parse_end_rewards(block: Block) -> dict:
             if minutes is not None:
                 rewards["minutes"] = minutes
         elif key == "телепорт":
-            dest = _after_label(plain, "Телепорт:")
+            dest = _place_id_from_markdown(plain, "Телепорт:")
             if dest:
-                rewards["teleport"] = dest.split()[0]
+                rewards["teleport"] = dest
         elif key in ("сейв", "змінні", "змінна", "var", "прапорці", "прапорець"):
             flags = _parse_flags(plain)
             if flags:
