@@ -30,8 +30,14 @@ def proxy_dir() -> Path:
     return root
 
 
-def prune_proxy_cache(*, max_age_sec: int = 7 * 24 * 3600) -> int:
-    """Delete play-proxy WebMs older than max_age_sec. Returns how many were removed."""
+def prune_proxy_cache(
+    *,
+    max_age_sec: int = 14 * 24 * 3600,
+    max_files: int = 300,
+    max_bytes: int = 800 * 1024 * 1024,
+    min_keep_age_sec: int = 2 * 24 * 3600,
+) -> int:
+    """Delete old / excess play-proxy WebMs (age first, then LRU). Returns removed count."""
     import time
 
     root = proxy_dir()
@@ -41,11 +47,46 @@ def prune_proxy_cache(*, max_age_sec: int = 7 * 24 * 3600) -> int:
         entries = list(root.glob("*.webm")) + list(root.glob("*.partial.webm"))
     except OSError:
         return 0
+
+    surviving: list[tuple[float, int, Path]] = []
     for path in entries:
         try:
-            if now - path.stat().st_mtime > max_age_sec:
+            st = path.stat()
+            age = now - st.st_mtime
+            if age < max(0, min_keep_age_sec):
+                surviving.append((st.st_mtime, int(st.st_size), path))
+                continue
+            if max_age_sec > 0 and age > max_age_sec:
                 path.unlink(missing_ok=True)
                 removed += 1
+                continue
+            surviving.append((st.st_mtime, int(st.st_size), path))
+        except OSError:
+            continue
+
+    if max_files <= 0 and max_bytes <= 0:
+        return removed
+
+    protected: list[tuple[float, int, Path]] = []
+    evictable: list[tuple[float, int, Path]] = []
+    for row in surviving:
+        if now - row[0] < max(0, min_keep_age_sec):
+            protected.append(row)
+        else:
+            evictable.append(row)
+    evictable.sort(key=lambda row: row[0])
+    total_bytes = sum(size for _mtime, size, _path in protected) + sum(
+        size for _mtime, size, _path in evictable
+    )
+    while evictable and (
+        (max_files > 0 and len(protected) + len(evictable) > max_files)
+        or (max_bytes > 0 and total_bytes > max_bytes)
+    ):
+        _mtime, size, path = evictable.pop(0)
+        try:
+            path.unlink(missing_ok=True)
+            removed += 1
+            total_bytes = max(0, total_bytes - size)
         except OSError:
             continue
     return removed

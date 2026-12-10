@@ -36,7 +36,9 @@ class EditorBridge(QObject):
     page_ready = Signal()
     need_thumb = Signal(str, str, str)
     insert_kind = Signal(str, str, int)
-    want_checkpoint = Signal()
+    want_checkpoint = Signal(object)  # optional coalesce key
+    want_undo = Signal()
+    want_redo = Signal()
     block_clipboard = Signal(str)
     want_play_video = Signal(str, float, float, float, float)
     want_stop_video = Signal()
@@ -84,7 +86,21 @@ class EditorBridge(QObject):
 
     @Slot()
     def checkpoint(self) -> None:
-        self.want_checkpoint.emit()
+        self.want_checkpoint.emit(None)
+
+    @Slot(str)
+    def checkpointCoalesce(self, key: str) -> None:  # noqa: N802
+        """One undo step per focused field / block while typing."""
+        self.want_checkpoint.emit(str(key or "") or None)
+
+    @Slot()
+    def undo(self) -> None:
+        """Called from JS — WebEngine otherwise eats Ctrl+Z for contenteditable."""
+        self.want_undo.emit()
+
+    @Slot()
+    def redo(self) -> None:
+        self.want_redo.emit()
 
     @Slot(str)
     def setBlockClipboard(self, payload: str) -> None:  # noqa: N802
@@ -256,7 +272,9 @@ class WebEditorHost(QWidget):
         self.bridge.page_ready.connect(self._on_ready)
         self.bridge.need_thumb.connect(self._on_thumb)
         self.bridge.insert_kind.connect(self._on_insert_kind)
-        self.bridge.want_checkpoint.connect(lambda: self.host.checkpoint())
+        self.bridge.want_checkpoint.connect(self._on_want_checkpoint)
+        self.bridge.want_undo.connect(lambda: self.host.undo())
+        self.bridge.want_redo.connect(lambda: self.host.redo())
         self.bridge.block_clipboard.connect(self._on_block_clipboard)
         # ffmpeg muted overlay (no Qt Multimedia / no HTML5 H.264).
         self.bridge.want_play_video.connect(self.play_inline_video)
@@ -452,6 +470,11 @@ class WebEditorHost(QWidget):
 
         self._run("window.editorAPI.getDocument()", _done)
 
+    def _on_want_checkpoint(self, coalesce_key=None) -> None:
+        checkpoint = getattr(self.host, "checkpoint", None)
+        if callable(checkpoint):
+            checkpoint(coalesce_key)
+
     def _on_changed(self, payload: str) -> None:
         try:
             self._doc = Document.from_dict(json.loads(payload))
@@ -615,6 +638,12 @@ class WebEditorHost(QWidget):
         # Prefer qbmedia:// over data-URLs so opening a quest with many clips stays light.
         url = ""
         if image_path is not None and image_path.is_file():
+            try:
+                from quest_builder.thumbs import touch_cache
+
+                touch_cache(image_path)
+            except Exception:
+                pass
             url = media_url(image_path)
         if not url and not play_url and not missing:
             return
@@ -669,14 +698,20 @@ class WebEditorHost(QWidget):
 
     def _thumb_ready(self, path: str, png: str, error: str) -> None:
         ids = list(self._thumb_wait.get(path) or [])
-        if not ids or not png:
+        if not ids:
             return
-        shot = Path(png)
-        if not shot.is_file():
-            return
+        shot = Path(png) if png else None
+        if shot is not None and not shot.is_file():
+            shot = None
         for block_id in ids:
             play_url = self._play_urls.get(block_id, "")
-            self._push_thumb(block_id, shot, play_url=play_url)
+            if shot is not None:
+                self._push_thumb(block_id, shot, play_url=play_url)
+            elif play_url:
+                # Poster missing (GC race / ffmpeg) — keep Play usable.
+                self._push_thumb(block_id, None, play_url=play_url)
+            elif error:
+                self._push_thumb(block_id, None, missing=str(error) or path)
 
     def play_inline_video(self, block_id: str, x: float, y: float, w: float, h: float) -> None:
         self.stop_inline_video(restore=False)
@@ -859,7 +894,8 @@ class WebEditorHost(QWidget):
                     or bool(paths_from_mime(mime))
                 )
             )
-            if watched is self.view or external:
+            # Never log DragMove — it floods qb_dnd.log and freezes the UI.
+            if event.type() != QEvent.Type.DragMove and (watched is self.view or external):
                 dnd_log(
                     f"filter {event.type().name} watched={type(watched).__name__} "
                     f"is_view={watched is self.view} external={external} formats={formats}"
@@ -870,28 +906,31 @@ class WebEditorHost(QWidget):
                 return False
             if event.type() == QEvent.Type.Drop:
                 self._handle_drop(event, watched)
+            elif event.type() == QEvent.Type.DragEnter:
+                self._accept_drag(event, log=True)
             else:
-                self._accept_drag(event)
+                self._accept_drag(event, log=False)
             return True
         return super().eventFilter(watched, event)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
         dnd_log("WebEditorHost.dragEnterEvent")
-        self._accept_drag(event)
+        self._accept_drag(event, log=True)
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
-        self._accept_drag(event)
+        self._accept_drag(event, log=False)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
         dnd_log("WebEditorHost.dropEvent")
         self._handle_drop(event, self)
 
-    def _accept_drag(self, event) -> None:
+    def _accept_drag(self, event, *, log: bool = False) -> None:
         mime = event.mimeData()
         ok = bool(
             mime.hasFormat(MIME_NEW) or mime.hasFormat(MIME_FILE) or paths_from_mime(mime)
         )
-        dnd_log(f"_accept_drag ok={ok} formats={list(mime.formats())}")
+        if log:
+            dnd_log(f"_accept_drag ok={ok} formats={list(mime.formats())}")
         if ok:
             event.acceptProposedAction()
             return

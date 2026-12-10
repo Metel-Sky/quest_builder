@@ -22,9 +22,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from quest_builder.play_proxy import prune_proxy_cache
+from quest_builder.housekeep import run_housekeep
 from quest_builder.project import ProjectIndex, _looks_like_npc_dir, scan_project
-from quest_builder.thumbs import prune_cache
 from quest_builder.ui.win_icons import back_icon, forward_icon, up_icon
 
 ROLE_PATH = Qt.ItemDataRole.UserRole
@@ -425,11 +424,7 @@ class ProjectTree(QWidget):
             self.refresh()
             self._restore_selection(selected)
         try:
-            prune_cache()
-        except OSError:
-            pass
-        try:
-            prune_proxy_cache()
+            run_housekeep()
         except OSError:
             pass
 

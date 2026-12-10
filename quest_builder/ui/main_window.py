@@ -61,6 +61,7 @@ from quest_builder.project import (
     strip_resolved,
     write_project_marker,
 )
+from quest_builder.housekeep import run_housekeep
 from quest_builder.thumbs import resolve_media_path
 from quest_builder.ui.app_header import AppHeader
 from quest_builder.ui.file_browser import FileBrowser
@@ -369,6 +370,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence.StandardKey.Save, self, self.save_project)
         QShortcut(QKeySequence.StandardKey.Open, self, self.open_project)
         QShortcut(QKeySequence.StandardKey.New, self, self.new_document)
+        # When the web editor has focus, editor.js intercepts Ctrl+Z/Y and calls the bridge.
+        # These shortcuts cover focus on Qt chrome (tree, palette, tabs).
         QShortcut(QKeySequence.StandardKey.Undo, self, self.undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, self.redo)
         QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.assemble_quest)
@@ -387,6 +390,12 @@ class MainWindow(QMainWindow):
         self._locations_timer.timeout.connect(self._maybe_reload_locations)
         self._locations_timer.start()
 
+        # Cache / log GC — startup + every 5 minutes during long sessions.
+        self._housekeep_timer = QTimer(self)
+        self._housekeep_timer.setInterval(5 * 60 * 1000)
+        self._housekeep_timer.timeout.connect(self._run_housekeep)
+        self._housekeep_timer.start()
+
     @property
     def editor(self):
         """Active pane editor — kept for any leftover callers."""
@@ -395,6 +404,37 @@ class MainWindow(QMainWindow):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         QTimer.singleShot(0, self._after_show)
+
+    def _refresh_all_media(self) -> None:
+        """Re-push posters after cache GC so qbmedia:// URLs stay valid."""
+        for session in self.workspace.sessions.values():
+            editor = getattr(session, "editor", None)
+            if editor is None:
+                continue
+            try:
+                editor.refresh_media()
+            except Exception:
+                continue
+
+    def _run_housekeep(self) -> None:
+        try:
+            stats = run_housekeep()
+        except Exception:
+            return
+        dropped = int(stats.get("thumbs") or 0) + int(stats.get("play_proxy") or 0)
+        log_bytes = int(stats.get("dnd_log_bytes") or 0)
+        if dropped:
+            # Deleted preview files → refresh open canvases so thumbs regenerate.
+            QTimer.singleShot(0, self._refresh_all_media)
+        if dropped or log_bytes:
+            parts = []
+            if stats.get("thumbs"):
+                parts.append(f"thumbs −{stats['thumbs']}")
+            if stats.get("play_proxy"):
+                parts.append(f"proxy −{stats['play_proxy']}")
+            if log_bytes:
+                parts.append(f"log −{max(1, log_bytes // 1024)} KB")
+            self.status("Прибрано кеш: " + ", ".join(parts))
 
     def _after_show(self) -> None:
         if not self._did_split and not self._split_ready:
@@ -410,6 +450,8 @@ class MainWindow(QMainWindow):
             editor = self.workspace.active_editor()
             if editor:
                 editor.focus_title()
+        # First GC after thumbs for the open quest had a chance to load/touch.
+        QTimer.singleShot(30_000, self._run_housekeep)
 
     def media_file(self, path: str) -> str:
         session = self.workspace.active_session()
@@ -606,9 +648,7 @@ class MainWindow(QMainWindow):
         except (OSError, TypeError, ValueError) as exc:
             QMessageBox.critical(self, "Не відкрилося", str(exc))
             return
-        remembered = self._read_scroll(path)
-        if remembered is not None:
-            document.scroll_y = remembered
+        self._apply_open_scroll(document, path)
 
         existing = None
         for session in self.workspace.sessions.values():
@@ -651,10 +691,8 @@ class MainWindow(QMainWindow):
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             QMessageBox.critical(self, "Не відкрилося", str(exc))
             return
-        # Prefer last viewport from this machine (survives close without save).
-        remembered = self._read_scroll(path)
-        if remembered is not None:
-            document.scroll_y = remembered
+        # Prefer scroll from last file save; else machine memory.
+        self._apply_open_scroll(document, path)
         if new_tab:
             session = self.workspace.open_in_new_session(path, document, media_base)
         else:
@@ -1519,6 +1557,23 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _scroll_key(path: str) -> str:
         return str(Path(path).resolve()).replace("\\", "/")
+
+    @staticmethod
+    def _file_has_scroll_y(path: str) -> bool:
+        """True when the saved JSON already stores scroll_y from a prior save."""
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return False
+        return isinstance(data, dict) and "scroll_y" in data
+
+    def _apply_open_scroll(self, document: Document, path: str) -> None:
+        """Restore viewport: last save in file wins over QSettings memory."""
+        if path and self._file_has_scroll_y(path):
+            return
+        remembered = self._read_scroll(path)
+        if remembered is not None:
+            document.scroll_y = remembered
 
     def remember_scroll_for(self, path: str, y: int) -> None:
         """Persist editor scroll for a quest path (no dirty flag)."""

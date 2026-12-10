@@ -2749,8 +2749,42 @@
     return false;
   }
 
+  function isFormattingOnlySpan(span) {
+    // Color/size marks on button-row comments must stay text — not become chips.
+    if (!span || span.tagName !== "SPAN") return false;
+    if (span.className) return false;
+    const style = (span.getAttribute("style") || "").trim();
+    if (!style) return true;
+    const props = style
+      .split(";")
+      .map((part) => part.split(":")[0].trim().toLowerCase())
+      .filter(Boolean);
+    if (!props.length) return true;
+    const formatOnly = new Set([
+      "color",
+      "font-size",
+      "font-family",
+      "font-weight",
+      "font-style",
+      "font-variant",
+      "text-decoration",
+      "text-decoration-line",
+      "text-decoration-color",
+      "text-decoration-style",
+      "letter-spacing",
+      "line-height",
+      "opacity",
+      "-webkit-text-fill-color",
+      "-webkit-text-stroke",
+      "-webkit-text-stroke-width",
+      "-webkit-text-stroke-color",
+    ]);
+    return props.every((prop) => formatOnly.has(prop));
+  }
+
   function scrubBrokenButtonSpans(el) {
     // Pasted HTML sometimes leaves bare <span style="…"> instead of .quest-button.
+    // Do NOT treat foreColor/font spans on comments as chips.
     if (!el || !isButtonsField(el)) return;
     Array.from(el.querySelectorAll("span")).forEach((span) => {
       if (
@@ -2763,6 +2797,7 @@
         return;
       }
       if (span.querySelector?.(".quest-button, .quest-if, .button-add")) return;
+      if (isFormattingOnlySpan(span)) return;
       const label = (span.textContent || "").replace(/\s+/g, " ").trim();
       if (!label) {
         span.remove();
@@ -2770,6 +2805,13 @@
       }
       // Only lift spans that look like a single pasted chip (no nested blocks).
       if (span.children.length) return;
+      // Chip paste usually carries background/padding/border — require that chrome.
+      const style = (span.getAttribute("style") || "").toLowerCase();
+      const looksLikeChip =
+        /background(-color)?\s*:/.test(style) ||
+        /border(-radius)?\s*:/.test(style) ||
+        /padding\s*:/.test(style);
+      if (!looksLikeChip) return;
       const chip = makeQuestButton(label);
       span.replaceWith(chip);
     });
@@ -3301,7 +3343,12 @@
           changed();
         }
       });
-      el.addEventListener("focus", () => clearBlockSelectionOutline());
+      el.addEventListener("focus", () => {
+        clearBlockSelectionOutline();
+        if (bridge && typeof bridge.checkpointCoalesce === "function") {
+          bridge.checkpointCoalesce(`${block.id}:heading`);
+        }
+      });
       body.appendChild(el);
     } else if (block.type === "text") {
       const el = document.createElement("div");
@@ -3353,6 +3400,11 @@
       el.addEventListener("input", () => {
         block.text = el.textContent || "";
         changed();
+      });
+      el.addEventListener("focus", () => {
+        if (bridge && typeof bridge.checkpointCoalesce === "function") {
+          bridge.checkpointCoalesce(`${block.id}:code`);
+        }
       });
       body.appendChild(el);
     } else if (block.type === "divider") {
@@ -3580,7 +3632,12 @@
     text.innerHTML = prepareHtml(item.text);
     wireButtonRow(text);
     ensureButtonAdder(text);
-    text.addEventListener("focus", () => clearBlockSelectionOutline());
+    text.addEventListener("focus", () => {
+      clearBlockSelectionOutline();
+      if (bridge && typeof bridge.checkpointCoalesce === "function") {
+        bridge.checkpointCoalesce(`${block.id}:item:${index}`);
+      }
+    });
     text.addEventListener("input", () => {
       if (realizeButtonsLive(text)) {
         const sel = window.getSelection();
@@ -4406,6 +4463,10 @@
   function wireTextEdit(el, block, field = "markdown") {
     el.addEventListener("focus", () => {
       clearBlockSelectionOutline();
+      // One undo step for this field while typing (before first keystroke).
+      if (bridge && typeof bridge.checkpointCoalesce === "function") {
+        bridge.checkpointCoalesce(`${block.id}:${field}`);
+      }
       if (field === "title") {
         el.dataset.prevTitle = serializeTitleNodes(el) || block.title || "";
       }
@@ -6156,6 +6217,34 @@
       shareBlockClipboard([]);
     }
   });
+
+  // Capture phase: beat Chromium contenteditable's own Ctrl+Z before it mutates the DOM.
+  document.addEventListener(
+    "keydown",
+    (ev) => {
+      const mod = ev.ctrlKey || ev.metaKey;
+      if (!mod || ev.altKey) return;
+      const z = ev.key === "z" || ev.key === "Z";
+      const y = ev.key === "y" || ev.key === "Y";
+      if (!z && !y) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      try {
+        flushEditingChips();
+        flushLiveMarkdown();
+        emitChange();
+      } catch (_err) {
+        /* still undo/redo */
+      }
+      const redo = y || (z && ev.shiftKey);
+      if (redo) {
+        if (bridge && typeof bridge.redo === "function") bridge.redo();
+      } else if (bridge && typeof bridge.undo === "function") {
+        bridge.undo();
+      }
+    },
+    true
+  );
 
   document.addEventListener("keydown", (ev) => {
     const mod = ev.ctrlKey || ev.metaKey;

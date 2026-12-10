@@ -24,8 +24,28 @@ def cache_dir() -> Path:
     return root
 
 
-def prune_cache(*, max_age_sec: int = 7 * 24 * 3600) -> int:
-    """Delete thumb PNGs older than max_age_sec. Returns how many were removed."""
+def touch_cache(path: Path) -> None:
+    """Bump mtime so housekeep won't delete a preview that is still in use."""
+    try:
+        if path.is_file():
+            path.touch(exist_ok=True)
+    except OSError:
+        pass
+
+
+def prune_cache(
+    *,
+    max_age_sec: int = 14 * 24 * 3600,
+    max_files: int = 2000,
+    max_bytes: int = 800 * 1024 * 1024,
+    min_keep_age_sec: int = 2 * 24 * 3600,
+) -> int:
+    """Delete old / excess thumb PNGs (age first, then LRU). Returns how many removed.
+
+    Files touched in the last ``min_keep_age_sec`` are never removed — opening a
+    quest reuses content-hashed previews without rewriting them, so we bump mtime
+    on use and protect recent hits from GC.
+    """
     import time
 
     root = cache_dir()
@@ -35,11 +55,47 @@ def prune_cache(*, max_age_sec: int = 7 * 24 * 3600) -> int:
         entries = list(root.glob("*.png"))
     except OSError:
         return 0
+
+    surviving: list[tuple[float, int, Path]] = []
     for path in entries:
         try:
-            if now - path.stat().st_mtime > max_age_sec:
+            st = path.stat()
+            age = now - st.st_mtime
+            if age < max(0, min_keep_age_sec):
+                surviving.append((st.st_mtime, int(st.st_size), path))
+                continue
+            if max_age_sec > 0 and age > max_age_sec:
                 path.unlink(missing_ok=True)
                 removed += 1
+                continue
+            surviving.append((st.st_mtime, int(st.st_size), path))
+        except OSError:
+            continue
+
+    if max_files <= 0 and max_bytes <= 0:
+        return removed
+
+    # Only LRU-evict entries older than the keep window.
+    protected: list[tuple[float, int, Path]] = []
+    evictable: list[tuple[float, int, Path]] = []
+    for row in surviving:
+        if now - row[0] < max(0, min_keep_age_sec):
+            protected.append(row)
+        else:
+            evictable.append(row)
+    evictable.sort(key=lambda row: row[0])  # oldest first
+    total_bytes = sum(size for _mtime, size, _path in protected) + sum(
+        size for _mtime, size, _path in evictable
+    )
+    while evictable and (
+        (max_files > 0 and len(protected) + len(evictable) > max_files)
+        or (max_bytes > 0 and total_bytes > max_bytes)
+    ):
+        _mtime, size, path = evictable.pop(0)
+        try:
+            path.unlink(missing_ok=True)
+            removed += 1
+            total_bytes = max(0, total_bytes - size)
         except OSError:
             continue
     return removed

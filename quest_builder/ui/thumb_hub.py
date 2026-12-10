@@ -7,7 +7,7 @@ import threading
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from quest_builder.models import IMAGE_EXT, VIDEO_EXT
-from quest_builder.thumbs import PREVIEW_W, cache_file, render_preview
+from quest_builder.thumbs import PREVIEW_W, cache_file, render_preview, touch_cache
 
 
 class ThumbHub(QObject):
@@ -64,6 +64,7 @@ class ThumbHub(QObject):
         except OSError:
             cached = None
         if cached is not None and cached.is_file() and cached.stat().st_size > 0:
+            touch_cache(cached)
             self.ready.emit(path, str(cached), "")
             return
         with self._lock:
@@ -106,12 +107,14 @@ def _build(path: str) -> tuple[str, str]:
     except OSError as exc:
         return "", str(exc)
     if dest.is_file() and dest.stat().st_size > 0:
+        touch_cache(dest)
         return str(dest), ""
     ext = src.suffix.lower()
     if ext not in VIDEO_EXT and ext not in IMAGE_EXT:
         return "", "Невідомий тип файлу"
     dest.parent.mkdir(parents=True, exist_ok=True)
     if render_preview(src, dest, PREVIEW_W):
+        touch_cache(dest)
         return str(dest), ""
     if ext in VIDEO_EXT:
         return "", "Не вдалося зняти кадр"

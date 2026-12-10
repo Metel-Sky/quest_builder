@@ -996,13 +996,15 @@ def _quest_embed_group(
     title: str,
     rel_path: str,
     children: list[Block] | None = None,
+    *,
+    open: bool = False,
 ) -> Block:
     """Inline quest dropdown on the NPC home «Квести» strip."""
     qid = str(quest_id or "").strip()
     return Block(
         type="dropdown",
         title=str(title or qid or "Квест").strip() or "Квест",
-        open=False,
+        open=bool(open),
         color=FG["orange"],
         caption=qid,
         path=str(rel_path or "").replace("\\", "/"),

@@ -253,7 +253,9 @@ def load_npc_home(folder: str | Path) -> tuple[Document, Path]:
     else:
         schedule.title = NPC_SCHEDULE_TITLE
     events.title = NPC_EVENTS_TITLE
-    # Keep open/closed as saved (do not force-collapse — that hid unsaved DOM edits).
+    # Card + schedule always start collapsed; quests/events keep last-save open state.
+    card.open = False
+    schedule.open = False
 
     quest_blocks = []
     for q in quests_meta.get("quests") or []:
@@ -263,8 +265,7 @@ def load_npc_home(folder: str | Path) -> tuple[Document, Path]:
         if embed is not None:
             quest_blocks.append(embed)
     quests = _npc_quests_section(quest_blocks)
-    # Quests strip is regenerated from quests.json; start collapsed.
-    quests.open = False
+    quests.open = bool(quests_meta.get("open", False))
 
     blocks = [card, schedule, quests, events]
     if item_doc is not None or _wants_item_info(npc_dir):
@@ -317,14 +318,22 @@ def save_npc_home(
     if events is None:
         events = _npc_events_section()
 
-    card_doc = Document(title=document.title or npc_dir.name, blocks=[Block.from_dict(card.to_dict())])
+    scroll_y = max(0, int(getattr(document, "scroll_y", 0) or 0))
+    # Persist open flags as-is (card/schedule are force-collapsed only on next load).
+    card_doc = Document(
+        title=document.title or npc_dir.name,
+        blocks=[Block.from_dict(card.to_dict())],
+        scroll_y=scroll_y,
+    )
     schedule_doc = Document(
         title=document.title or npc_dir.name,
         blocks=[Block.from_dict(schedule.to_dict())],
+        scroll_y=scroll_y,
     )
     events_doc = Document(
         title=document.title or npc_dir.name,
         blocks=[Block.from_dict(events.to_dict())],
+        scroll_y=scroll_y,
     )
     # Bundle NPC-level media only (quest embeds are handled per-quest below).
     bundle_project_media(card_doc, npc_dir, base)
@@ -347,8 +356,12 @@ def save_npc_home(
         bundle_project_media(items_doc, npc_dir, base)
         _write_json(npc_dir / ITEM_INFO_JSON, items_doc.to_dict())
 
-    quests_meta = {"version": 1, "quests": []}
     quests_sec = _find_section(document.blocks, NPC_QUESTS_TITLE)
+    quests_meta = {
+        "version": 1,
+        "open": bool(quests_sec.open) if quests_sec is not None else False,
+        "quests": [],
+    }
     if quests_sec is not None:
         quests_meta["quests"] = _save_quest_embeds(npc_dir, quests_sec, media_base=base)
     _write_json(npc_dir / QUESTS_JSON, quests_meta)
@@ -440,7 +453,11 @@ def _read_quests_meta(npc_dir: Path) -> dict:
     quests = data.get("quests")
     if not isinstance(quests, list):
         quests = []
-    return {"version": int(data.get("version") or 1), "quests": quests}
+    return {
+        "version": int(data.get("version") or 1),
+        "open": bool(data.get("open", False)),
+        "quests": quests,
+    }
 
 
 def _section_document(home: Document, title: str) -> Document:
@@ -603,7 +620,13 @@ def _embed_quest_block(npc_dir: Path, entry: dict) -> Block | None:
     quest_path = resolve_quest_path(npc_dir, rel)
     if quest_path is None:
         # Keep a stub so the index entry is still editable on canvas.
-        return _quest_embed_group(qid or Path(rel).parent.name, title, rel, [])
+        return _quest_embed_group(
+            qid or Path(rel).parent.name,
+            title,
+            rel,
+            [],
+            open=bool(entry.get("open", False)),
+        )
     quest_doc = _load_document(quest_path)
     children = [Block.from_dict(b.to_dict()) for b in (quest_doc.blocks or [])]
     prefix = _quest_media_prefix(rel)
@@ -612,7 +635,13 @@ def _embed_quest_block(npc_dir: Path, entry: dict) -> Block | None:
     embed_id = qid or quest_path.parent.name
     embed_title = (quest_doc.title or title or embed_id).strip() or embed_id
     rel_norm = str(quest_path.relative_to(npc_dir.resolve())).replace("\\", "/")
-    return _quest_embed_group(embed_id, embed_title, rel_norm, children)
+    return _quest_embed_group(
+        embed_id,
+        embed_title,
+        rel_norm,
+        children,
+        open=bool(entry.get("open", False)),
+    )
 
 
 def _quest_media_prefix(rel_quest_path: str) -> str:
@@ -714,5 +743,12 @@ def _save_quest_embeds(npc_dir: Path, section: Block, *, media_base: str) -> lis
         child.path = rel_out
         child.caption = qid
         child.title = title
-        out.append({"id": qid, "title": title, "path": rel_out})
+        out.append(
+            {
+                "id": qid,
+                "title": title,
+                "path": rel_out,
+                "open": bool(child.open),
+            }
+        )
     return out
