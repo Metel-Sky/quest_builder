@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 2,
+  "id": "99_v2_sample",
+  "title": "99 v2 sample",
+  "contentId": "cherieV2sample_01",
+  "ownerId": "cherie",
+  "start": {
+    "owner": "Cherie",
+    "placeId": null,
+    "prerequisites": "",
+    "parameters": "",
+    "variables": "",
+    "when": {
+      "days": []
+    },
+    "extraInfo": ""
+  },
+  "steps": [
+    {
+      "key": "step_01",
+      "index": "01",
+      "tapLabel": "Hi",
+      "dialog": "Hello",
+      "bodyButtons": [
+        "Піти"
+      ],
+      "media": [],
+      "end": null
+    }
+  ],
+  "meta": {
+    "stub": false,
+    "notes": ""
+  }
+}

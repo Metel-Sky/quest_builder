@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 2,
+  "id": "01_animator",
+  "title": "01 animator",
+  "contentId": "cherieAnimator_01",
+  "ownerId": "cherie",
+  "start": {
+    "owner": "Cherie",
+    "placeId": "city.mall.gift.office",
+    "prerequisites": "Cherie в офісі за розкладом, hiredGiftStore = false",
+    "parameters": "сила ≥150, масаж ≥ 50",
+    "variables": "",
+    "when": {
+      "days": [],
+      "from": null,
+      "to": null
+    },
+    "extraInfo": "Пороги найму: сила ≥150 і масаж ≥50; зміна 2 год…"
+  },
+  "steps": [
+    {
+      "key": "step_01",
+      "index": "01",
+      "tapLabel": "на кабінет чері",
+      "dialog": "— Добрий день.\n\n— Добрий, ви щось хотіли?",
+      "bodyButtons": ["Спитати про роботу", "Піти"],
+      "media": [{ "kind": "video", "path": "media/tc_1.webm" }],
+      "end": null
+    },
+    {
+      "key": "step_04",
+      "index": "04",
+      "tapLabel": "Погодитись",
+      "dialog": "Чудово! Тоді чекаю вас у вихідні в офісі, з 12:00 до 16:00.",
+      "bodyButtons": ["Піти"],
+      "media": [{ "kind": "video", "path": "media/tc_1.webm" }],
+      "end": {
+        "minutes": 30,
+        "teleport": "up",
+        "flags": { "hiredGiftStore": true },
+        "alex": {},
+        "owner": {},
+        "money": null,
+        "moneyBanner": null
+      }
+    }
+  ],
+  "meta": {
+    "stub": false,
+    "notes": ""
+  }
+}
